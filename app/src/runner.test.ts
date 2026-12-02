@@ -56,6 +56,7 @@ import {
   handoffInputFields,
   validateRunOptions,
   attemptStartComment,
+  runnerSettings,
   type TimeoutTrackerState,
 } from "./runner.js";
 import { ensureTaskClone, repoWorkdir, taskBranch, TASK_ROOT } from "./workdir.js";
@@ -1555,4 +1556,14 @@ test("a task clone of an LFS repo is current, has real LFS files, and its push u
     else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// Command-line settings outrank the run user's settings.json, so an agent run
+// stays out of Claude Code telemetry even once that file sets an OpenTelemetry env.
+test("runnerSettings opts the run out of Claude Code telemetry and keeps the Bash timeouts", () => {
+  assert.deepEqual(JSON.parse(runnerSettings()).env, {
+    BASH_DEFAULT_TIMEOUT_MS: "1800000",
+    BASH_MAX_TIMEOUT_MS: "1800000",
+    CLAUDE_CODE_ENABLE_TELEMETRY: "0",
+  });
 });

@@ -1000,3 +1000,13 @@ test("a result arriving after the drain fuse fired does not end the turn twice",
     [0.11, 0.4],
   );
 });
+
+// Settings outrank the run user's settings.json, and the env covers the
+// spawned CLI itself, so an SDK chat session stays out of Claude Code
+// telemetry even once that file sets an OpenTelemetry env.
+test("a session opts out of Claude Code telemetry in both its settings and its env", async () => {
+  const h = sessionHarness();
+  await h.session.send("go");
+  assert.deepEqual(h.options?.settings, { env: { CLAUDE_CODE_ENABLE_TELEMETRY: "0" } });
+  assert.equal(h.options?.env?.CLAUDE_CODE_ENABLE_TELEMETRY, "0");
+});

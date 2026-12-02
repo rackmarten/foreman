@@ -7,6 +7,7 @@ import {
   hostPermissionMcpConfig,
   hostPermissionSettings,
   latestHumanMessage,
+  planningSettings,
   resolvePersona,
 } from "./chat.js";
 import { DEFAULT_EFFORT, DEFAULT_MODEL, modelArgs, resolveEffort } from "./agent-settings.js";
@@ -184,6 +185,14 @@ test("hostPermissionSettings registers permission-gate as a PreToolUse hook on B
   assert.equal(entries[0].hooks[0].type, "command");
   assert.match(entries[0].hooks[0].command, /CHAT_PERMISSION_GATE_RUN=1/);
   assert.match(entries[0].hooks[0].command, /permission-gate\.(ts|js)$/);
+});
+
+// Command-line settings outrank the run user's settings.json, so a chat turn
+// of either persona stays out of Claude Code telemetry even once that file
+// sets an OpenTelemetry env.
+test("both chat personas' --settings opt out of Claude Code telemetry", () => {
+  assert.equal(JSON.parse(hostPermissionSettings()).env.CLAUDE_CODE_ENABLE_TELEMETRY, "0");
+  assert.deepEqual(JSON.parse(planningSettings()), { env: { CLAUDE_CODE_ENABLE_TELEMETRY: "0" } });
 });
 
 test("the chat turn timeout clears the approval wait it has to outlive", async () => {
