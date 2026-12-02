@@ -8,6 +8,12 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
 ## [Unreleased]
 
 ### Changed
+- Agent runs and chat turns opt out of Claude Code telemetry
+  (`CLAUDE_CODE_ENABLE_TELEMETRY=0`, in both the spawn env and the
+  `--settings`/SDK settings, which outrank the run user's `settings.json`).
+  Their spend is reported through handoffs and chat usage, so an
+  OpenTelemetry env in a mirrored `settings.json` no longer counts it a
+  second time as interactive use.
 - A run that ends with a result and no PR (a no-commit session accepted for
   review, an LLM gateway answer) moves to `review` through
   `POST /tasks/:id/pipeline` instead of a status PATCH, since pinboard no

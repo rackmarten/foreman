@@ -28,7 +28,7 @@ import {
   type Project,
 } from "./pinboard.js";
 import { CHAT_ALLOWED_TOOLS, CHAT_DISALLOWED_TOOLS, DEFAULT_EFFORT, DEFAULT_MODEL } from "./agent-settings.js";
-import { claudeBin, inheritedEnv, spawnEnvOrThrow, type SpawnEnv } from "./spawn-env.js";
+import { agentEnv, claudeBin, spawnEnvOrThrow, TELEMETRY_OPT_OUT, type SpawnEnv } from "./spawn-env.js";
 
 // see work.ts's WORKSPACE_ROOT for why this moved up one level.
 const WORKSPACE_ROOT = workspaceRoot();
@@ -214,6 +214,7 @@ export function hostPermissionSettings(): string {
   const gatePath = fileURLToPath(new URL(`./permission-gate${isTs ? ".ts" : ".js"}`, import.meta.url));
   const command = isTs ? `npx tsx ${gatePath}` : `${process.execPath} ${gatePath}`;
   return JSON.stringify({
+    env: TELEMETRY_OPT_OUT,
     hooks: {
       PreToolUse: [
         {
@@ -223,6 +224,12 @@ export function hostPermissionSettings(): string {
       ],
     },
   });
+}
+
+// The planning persona's inline `--settings`: only the telemetry opt-out (see
+// spawn-env.ts). The host persona carries it in hostPermissionSettings.
+export function planningSettings(): string {
+  return JSON.stringify({ env: TELEMETRY_OPT_OUT });
 }
 
 async function spawnChatTurn(
@@ -274,6 +281,7 @@ async function spawnChatTurn(
     // so there's nothing there worth an inline approval round-trip for.
     args.push("--permission-mode", "bypassPermissions", "--permission-prompts", "none");
     args.push("--allowedTools", CHAT_ALLOWED_TOOLS.join(","), "--disallowedTools", CHAT_DISALLOWED_TOOLS.join(","));
+    args.push("--settings", planningSettings());
   }
   if (resumeSessionId) args.push("--resume", resumeSessionId);
 
@@ -281,12 +289,7 @@ async function spawnChatTurn(
   // spawn-env.ts.
   const child = spawn(claudeBin(), args, {
     cwd,
-    env: {
-      ...inheritedEnv(),
-      ...spawnEnv,
-      WORK_ACTOR_TYPE: "agent",
-      WORK_ACTOR_NAME: "foreman-chat",
-    },
+    env: agentEnv(spawnEnv, { WORK_ACTOR_TYPE: "agent", WORK_ACTOR_NAME: "foreman-chat" }),
   });
 
   // the prompt is passed as an argument, so nothing is ever

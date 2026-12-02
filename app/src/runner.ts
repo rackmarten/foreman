@@ -64,7 +64,7 @@ import { DEFAULT_ALLOWED_TOOLS, DEFAULT_DISALLOWED_TOOLS, DEFAULT_MODEL, modelAr
 import { resolveAgentForTask, type ResolvedAgent } from "./routing.js";
 import { buildEightBallPrompt, createEightBallClient } from "./eightball.js";
 import { DISK_CHECK, EIGHT_BALL_CHECK, eightBallProject, health, seatCheck } from "./health.js";
-import { claudeBin, inheritedEnv, resolveSpawnEnv, type SpawnEnv } from "./spawn-env.js";
+import { agentEnv, claudeBin, resolveSpawnEnv, TELEMETRY_OPT_OUT, type SpawnEnv } from "./spawn-env.js";
 import {
   TASK_ROOT,
   ensureTaskClone,
@@ -1144,6 +1144,13 @@ export function attemptStartComment(attempt: number, attempts: number, model: st
   return `Attempt ${attempt}/${attempts} starting (model ${model}, effort ${effort}).`;
 }
 
+// The inline `--settings` for an agent run: the same Bash timeouts as its spawn
+// env, kept from when another seat's spawn went through sudo, whose env_reset
+// dropped them, and the telemetry opt-out (see spawn-env.ts).
+export function runnerSettings(): string {
+  return JSON.stringify({ env: { BASH_DEFAULT_TIMEOUT_MS: "1800000", BASH_MAX_TIMEOUT_MS: "1800000", ...TELEMETRY_OPT_OUT } });
+}
+
 async function runOneAttempt(
   task: Task,
   project: Project,
@@ -1238,10 +1245,8 @@ async function runOneAttempt(
     DEFAULT_DISALLOWED_TOOLS.join(","),
     "--json-schema",
     JSON.stringify(HANDOFF_SCHEMA),
-    // same Bash timeouts as the spawn env below, kept from when
-    // another seat's spawn went through sudo, whose env_reset dropped them.
     "--settings",
-    JSON.stringify({ env: { BASH_DEFAULT_TIMEOUT_MS: "1800000", BASH_MAX_TIMEOUT_MS: "1800000" } }),
+    runnerSettings(),
   ];
 
   // Both a fresh and a resumed session run with cwd at this task's own clone
@@ -1252,9 +1257,7 @@ async function runOneAttempt(
   // whole, so global.env reaches the agent.
   const child = spawn(claudeBin(), args, {
     cwd: primaryTarget.repoPath,
-    env: {
-      ...inheritedEnv(),
-      ...spawnEnv,
+    env: agentEnv(spawnEnv, {
       WORK_ACTOR_TYPE: "agent",
       WORK_ACTOR_NAME: agentName,
       // `work root` reads its task id from here (or from the cwd,
@@ -1264,7 +1267,7 @@ async function runOneAttempt(
       // Bash call instead of the default 2 (a turn per poll is what costs).
       BASH_DEFAULT_TIMEOUT_MS: "1800000",
       BASH_MAX_TIMEOUT_MS: "1800000",
-    },
+    }),
   });
 
   // same fix as chat.ts's spawnChatTurn, found here while verifying

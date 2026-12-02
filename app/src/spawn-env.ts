@@ -93,6 +93,20 @@ export function inheritedEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proce
   );
 }
 
+// Agent runs and chat turns never export Claude Code telemetry: their spend is
+// reported through handoffs and chat usage, and an OpenTelemetry env in the
+// run user's settings.json would count it a second time as interactive use.
+// Each spawn sets it both in its env and in its `--settings` env, since
+// command-line settings outrank the user's settings.json.
+export const TELEMETRY_OPT_OUT: SpawnEnv = { CLAUDE_CODE_ENABLE_TELEMETRY: "0" };
+
+// The full env of a `claude` spawn: inheritedEnv, the seat's credential, the
+// caller's own vars, and the telemetry opt-out last so nothing inherited
+// turns it back on.
+export function agentEnv(spawnEnv: SpawnEnv | undefined, extra: SpawnEnv, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...inheritedEnv(env), ...spawnEnv, ...extra, ...TELEMETRY_OPT_OUT };
+}
+
 export function claudeBin(): string {
   return process.env.CLAUDE_BIN ?? "claude";
 }

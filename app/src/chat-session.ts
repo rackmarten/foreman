@@ -35,7 +35,7 @@ import {
   type ChatPermissionRule,
   type ChatPermissionRuleInput,
 } from "./pinboard.js";
-import { inheritedEnv, type SpawnEnv } from "./spawn-env.js";
+import { agentEnv, TELEMETRY_OPT_OUT, type SpawnEnv } from "./spawn-env.js";
 import { evaluate as evaluateGate, hookOutput } from "./permission-gate.js";
 
 // A session with no operator activity for this long is torn down: a live
@@ -813,12 +813,10 @@ export class ChatSession {
       ...(this.opts.allowedTools ? { allowedTools: this.opts.allowedTools } : {}),
       ...(this.opts.disallowedTools ? { disallowedTools: this.opts.disallowedTools } : {}),
       ...(this.sessionId ? { resume: this.sessionId } : {}),
-      env: {
-        ...inheritedEnv(),
-        ...this.opts.spawnEnv,
-        WORK_ACTOR_TYPE: "agent",
-        WORK_ACTOR_NAME: "foreman-chat",
-      },
+      // The telemetry opt-out (see spawn-env.ts), as settings too because
+      // they outrank the run user's settings.json env.
+      settings: { env: TELEMETRY_OPT_OUT },
+      env: agentEnv(this.opts.spawnEnv, { WORK_ACTOR_TYPE: "agent", WORK_ACTOR_NAME: "foreman-chat" }),
     };
     this.query = this.deps.query({ prompt: this.input, options });
     this.pump = this.consume().catch((err: unknown) => {

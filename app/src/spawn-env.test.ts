@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { claudeBin, inheritedEnv, resolveSpawnEnv, spawnEnvOrThrow } from "./spawn-env.js";
+import { agentEnv, claudeBin, inheritedEnv, resolveSpawnEnv, spawnEnvOrThrow } from "./spawn-env.js";
 
 const peter = { id: 2, name: "peter", tokenEnvVar: "CLAUDE_OAUTH_TOKEN_PETER" };
 
@@ -55,6 +55,15 @@ test("inheritedEnv drops every seat's raw token var and the install credential, 
     PATH: "/bin",
   });
   assert.deepEqual(env, { EIGHT_BALL_URL: "u", PATH: "/bin" });
+});
+
+test("agentEnv carries the telemetry opt-out over an inherited opt-in, and drops raw token vars", () => {
+  const env = agentEnv(
+    { CLAUDE_CODE_OAUTH_TOKEN: "tok" },
+    { WORK_ACTOR_TYPE: "agent" },
+    { CLAUDE_CODE_ENABLE_TELEMETRY: "1", CLAUDE_OAUTH_TOKEN_PETER: "b", PATH: "/bin" },
+  );
+  assert.deepEqual(env, { CLAUDE_CODE_ENABLE_TELEMETRY: "0", CLAUDE_CODE_OAUTH_TOKEN: "tok", WORK_ACTOR_TYPE: "agent", PATH: "/bin" });
 });
 
 test("without a license token var, the install-wide credential is used", () => {
