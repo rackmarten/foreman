@@ -37,6 +37,7 @@ import {
   fetchCiFailure,
   fetchBranchHeadSha,
   fetchLatestCiRun,
+  handleAwaitingCi,
   orgForPr,
   decideAfterMerge,
   advanceWithLegacyFallback,
@@ -54,8 +55,9 @@ import {
   type DeploySequenceDeps,
   type CiFailure,
   type Exec,
+  type PipelineRepo,
 } from "./pipeline.js";
-import type { PullRequest } from "./pinboard.js";
+import type { PipelineTask, PullRequest } from "./pinboard.js";
 
 test("ciTimeoutMs defaults to 30 minutes when FOREMAN_CI_TIMEOUT_MINUTES is unset or empty", () => {
   assert.equal(ciTimeoutMs({}), 30 * 60 * 1000);
@@ -287,8 +289,8 @@ test("pipelineRepos collects every repo with a PR on this attempt's branch", () 
     { id: 13, url: "https://github.com/my-org/foreman/pull/0", repoSlug: "foreman", branchName: "task-99", state: "open" },
   ] as PullRequest[];
   assert.deepEqual(pipelineRepos(prs, "task-160"), [
-    { repoSlug: "pinboard", prUrl: "https://github.com/my-org/pinboard/pull/1", prId: 11 },
-    { repoSlug: "foreman", prUrl: "https://github.com/my-org/foreman/pull/2", prId: 12 },
+    { repoSlug: "pinboard", prUrl: "https://github.com/my-org/pinboard/pull/1", prId: 11, state: "merged" },
+    { repoSlug: "foreman", prUrl: "https://github.com/my-org/foreman/pull/2", prId: 12, state: "open" },
   ]);
 });
 
@@ -301,7 +303,7 @@ test("pipelineRepos keeps only the first PR per repo", () => {
     { id: 8, url: "https://github.com/my-org/glance/pull/8", repoSlug: "glance", branchName: "task-7", state: "closed" },
   ] as PullRequest[];
   assert.deepEqual(pipelineRepos(prs, "task-7"), [
-    { repoSlug: "glance", prUrl: "https://github.com/my-org/glance/pull/9", prId: 9 },
+    { repoSlug: "glance", prUrl: "https://github.com/my-org/glance/pull/9", prId: 9, state: "open" },
   ]);
 });
 
@@ -736,6 +738,67 @@ test("fetchCiFailure with a head SHA that has no run yet reads nothing older", (
   const failed = fetchCiFailure("my-org", "foo", "task-1", gh, "new");
   assert.equal(failed.runId, null);
   assert.match(failed.log, /no CI run found .* for new/);
+});
+
+// A task handed back after some of its PRs merged keeps those rows on the
+// same branch, and the merge deleted their head branch. Only the open PRs have
+// CI left to check.
+const CI_ENTRY: PipelineTask = {
+  taskId: 1,
+  title: "t",
+  stage: "awaiting_ci",
+  stageEnteredAt: "2026-12-01T10:00:00Z",
+  attemptCount: 2,
+  projectId: 1,
+  projectSlug: "site",
+  localPath: "my-org/site",
+  autoDeployAllowed: true,
+  executorMode: "agent",
+  prUrl: "https://github.com/my-org/site/pull/2",
+  prBranch: "task-1",
+  prRepoSlug: "site",
+};
+const MERGED_ALMANAC: PipelineRepo = { repoSlug: "almanac", prUrl: "https://github.com/my-org/almanac/pull/1", prId: 1, state: "merged" };
+const OPEN_SITE: PipelineRepo = { repoSlug: "site", prUrl: "https://github.com/my-org/site/pull/2", prId: 2, state: "open" };
+const GREEN_SITE: Array<[RegExp, string]> = [
+  [/api repos\/my-org\/site\/commits\/task-1/, "s1\n"],
+  [/run list --repo my-org\/site --branch task-1/, JSON.stringify([{ databaseId: 5, headSha: "s1", status: "completed", conclusion: "success", url: "https://gh/run/5" }])],
+  [/pr view \S+\/site\/pull\/2 --json mergeable/, "MERGEABLE\n"],
+  [/pr diff \S+\/site\/pull\/2 --name-only/, "src/index.ts\n"],
+];
+// Well inside the CI timeout, so an unreadable head would only wait.
+const CI_NOW = Date.parse("2026-12-01T10:05:00Z");
+
+test("a merged PR with a deleted branch is skipped and the open green PR moves the task on", async () => {
+  // No route for almanac at all: any gh call about it fails, like the 422
+  // for its deleted branch did.
+  const gh = fakeGh(GREEN_SITE);
+  const outcome = await handleAwaitingCi(CI_ENTRY, [MERGED_ALMANAC, OPEN_SITE], CI_NOW, gh);
+  assert.equal(outcome.moved, "awaiting_merge");
+  assert.equal(outcome.note, "CI green");
+  assert.ok(!gh.calls.some((call) => call.includes("almanac")), gh.calls.join("\n"));
+});
+
+test("a PR pinboard still has as open but GitHub has merged is skipped once its head cannot be read", async () => {
+  const gh = fakeGh([...GREEN_SITE, [/pr view \S+\/almanac\/pull\/1 --json state/, "MERGED\n"]]);
+  const outcome = await handleAwaitingCi(CI_ENTRY, [{ ...MERGED_ALMANAC, state: "open" }, OPEN_SITE], CI_NOW, gh);
+  assert.equal(outcome.moved, "awaiting_merge");
+  assert.ok(!gh.calls.some((call) => /pr diff \S+almanac/.test(call)));
+});
+
+test("an open PR whose head cannot be read still waits", async () => {
+  const gh = fakeGh([...GREEN_SITE, [/pr view \S+\/almanac\/pull\/1 --json state/, "OPEN\n"]]);
+  const outcome = await handleAwaitingCi(CI_ENTRY, [{ ...MERGED_ALMANAC, state: "open" }, OPEN_SITE], CI_NOW, gh);
+  assert.equal(outcome.moved, null);
+  assert.match(outcome.note, /could not read the head of task-1 for almanac/);
+});
+
+test("a task whose PRs are all merged parks instead of reading CI", async () => {
+  const gh = fakeGh([]);
+  const outcome = await handleAwaitingCi(CI_ENTRY, [MERGED_ALMANAC, { ...OPEN_SITE, state: "merged" }], CI_NOW, gh);
+  assert.equal(outcome.moved, "rework");
+  assert.match(outcome.comment ?? "", /already merged or closed/);
+  assert.deepEqual(gh.calls, []);
 });
 
 test("previousFailedRunId ignores markers not written by the pipeline", () => {

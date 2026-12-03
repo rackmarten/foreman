@@ -362,6 +362,10 @@ export interface PipelineRepo {
   // parent's branch here until a restack moves it (see restack.ts), even
   // after GitHub itself retargeted it, so the merge guard reads both.
   baseBranch?: string | null;
+  // pinboard's record of the PR. The CI stage only checks rows still open:
+  // a merged PR's head branch is deleted on merge, so there is nothing left
+  // to read. Optional so a hand-built list reads as open.
+  state?: PullRequest["state"];
 }
 
 // One task can land changes across several repos (see runner.ts's
@@ -377,7 +381,7 @@ export function pipelineRepos(prs: readonly PullRequest[], branch: string | null
     if (branch !== null && pr.branchName !== branch) continue;
     if (seen.has(pr.repoSlug)) continue;
     seen.add(pr.repoSlug);
-    repos.push({ repoSlug: pr.repoSlug, prUrl: pr.url, prId: pr.id, ...(pr.baseBranch ? { baseBranch: pr.baseBranch } : {}) });
+    repos.push({ repoSlug: pr.repoSlug, prUrl: pr.url, prId: pr.id, state: pr.state, ...(pr.baseBranch ? { baseBranch: pr.baseBranch } : {}) });
   }
   return repos;
 }
@@ -943,8 +947,8 @@ export function decideCiFailure(input: {
 
 // The PR's changed files, for the migration hold. `null` means the diff could
 // not be read at all, which decideAfterCi treats as a hold rather than a pass.
-function prChangedFiles(prUrl: string): string[] | null {
-  const result = run("gh", ["pr", "diff", prUrl, "--name-only"]);
+function prChangedFiles(prUrl: string, exec: Exec = run): string[] | null {
+  const result = exec("gh", ["pr", "diff", prUrl, "--name-only"]);
   if (!result.ok) return null;
   return result.stdout.split("\n").filter((line) => line.trim().length > 0);
 }
@@ -975,10 +979,14 @@ function rebaseAndPushBranch(taskId: number, repoSlug: string, branch: string): 
   return run("git", ["push", "--force-with-lease", "origin", branch], { cwd: repoPath });
 }
 
-function prIsMerged(prUrl: string): boolean {
-  const result = run("gh", ["pr", "view", prUrl, "--json", "state", "--jq", ".state"]);
-  return result.ok && result.stdout.trim() === "MERGED";
+// GitHub's state for a PR (OPEN, MERGED, CLOSED), null when gh could not
+// read it.
+export function fetchPrState(prUrl: string, exec: Exec = run): string | null {
+  const result = exec("gh", ["pr", "view", prUrl, "--json", "state", "--jq", ".state"]);
+  const state = result.stdout.trim();
+  return result.ok && state ? state : null;
 }
+
 
 // env tells deploy-service.sh who to report the deploy as in
 // pinboard's releases view (DEPLOY_ACTOR, DEPLOY_TASK_ID/DEPLOY_REQUEST_ID).
@@ -1119,20 +1127,31 @@ export function routeHandback(outcome: StageOutcome, executorMode: string | unde
   };
 }
 
-async function handleAwaitingCi(entry: PipelineTask, repos: PipelineRepo[], now: number): Promise<StageOutcome> {
+// Only PRs still open have CI left to check. A task handed back after some
+// of its PRs merged (a deploy failure, say) keeps those merged rows on the
+// same branch, and their head branch was deleted on merge: reading it fails
+// on every poll until the stage times out and parks a task whose open PRs
+// are green. pinboard's state settles most rows; a row it still has as open
+// whose head cannot be read is asked of GitHub before that counts as a
+// failure.
+export async function handleAwaitingCi(entry: PipelineTask, repos: PipelineRepo[], now: number, exec: Exec = run): Promise<StageOutcome> {
   const branch = entry.prBranch;
   if (!branch) return park("no branch recorded", "In `awaiting_ci` with no branch recorded on its PR, so CI cannot be checked. Left for a human.");
   const elapsed = stageElapsedMs(entry.stageEnteredAt, now);
 
+  const open = repos.filter((repo) => repo.state !== "merged" && repo.state !== "closed");
+  const checked: PipelineRepo[] = [];
   const holdRepos: string[] = [];
-  for (const repo of repos) {
+  for (const repo of open) {
     const org = orgForPr(repo.prUrl, entry.localPath);
     let ciRun: CiRunInfo | null;
     let headSha: string;
     try {
-      headSha = fetchBranchHeadSha(org, repo.repoSlug, branch);
-      ciRun = fetchLatestCiRun(org, repo.repoSlug, branch, headSha);
+      headSha = fetchBranchHeadSha(org, repo.repoSlug, branch, exec);
+      ciRun = fetchLatestCiRun(org, repo.repoSlug, branch, headSha, exec);
     } catch (err) {
+      const ghState = fetchPrState(repo.prUrl, exec);
+      if (ghState === "MERGED" || ghState === "CLOSED") continue;
       const reason = err instanceof Error ? err.message : String(err);
       // A `gh` blip is not a CI failure. Keep waiting and let the stage's own
       // timeout be what ends it, rather than parking a green task because
@@ -1141,9 +1160,9 @@ async function handleAwaitingCi(entry: PipelineTask, repos: PipelineRepo[], now:
       return park("CI unreadable", `Could not check CI for ${repo.repoSlug} for ${Math.round(elapsed / 60000)} minutes: ${reason}. Left for a human.`);
     }
 
-    const mergeable = fetchPrMergeable(repo.prUrl);
+    const mergeable = fetchPrMergeable(repo.prUrl, exec);
     // Only worth reading when there is no run to go by.
-    const hasWorkflows = !ciRun && mergeable !== "CONFLICTING" ? fetchHasWorkflows(org, repo.repoSlug, headSha) : true;
+    const hasWorkflows = !ciRun && mergeable !== "CONFLICTING" ? fetchHasWorkflows(org, repo.repoSlug, headSha, exec) : true;
     const decision = evaluateCiRun(ciRun, elapsed, CI_TIMEOUT_MS, CI_APPEAR_GRACE_MS, { mergeable, hasWorkflows });
     if (decision.decision === "wait") {
       return { moved: null, note: ciRun ? `CI still running for ${repo.repoSlug}` : `waiting for a CI run for ${repo.repoSlug}` };
@@ -1156,7 +1175,7 @@ async function handleAwaitingCi(entry: PipelineTask, repos: PipelineRepo[], now:
       );
     }
     if (decision.decision === "fail") {
-      const failure = fetchCiFailure(org, repo.repoSlug, branch, run, headSha);
+      const failure = fetchCiFailure(org, repo.repoSlug, branch, exec, headSha);
       const comments = await getComments(entry.taskId).catch(() => []);
       return decideCiFailure({
         repoSlug: repo.repoSlug,
@@ -1165,15 +1184,20 @@ async function handleAwaitingCi(entry: PipelineTask, repos: PipelineRepo[], now:
         reason: decision.reason,
         failure,
         previousRunId: previousFailedRunId(comments, repo.repoSlug),
-        redMain: fetchRedMain(org, repo.repoSlug),
+        redMain: fetchRedMain(org, repo.repoSlug, exec),
       });
     }
+    checked.push(repo);
+  }
+
+  if (checked.length === 0) {
+    return park("no open PR", "In `awaiting_ci`, but every PR on this branch is already merged or closed, so there is no CI left to check. Left for a human.");
   }
 
   // Only once every repo is green, so a task waiting on a slow CI run does not
   // re-read every other repo's diff on each poll.
-  for (const repo of repos) {
-    const files = prChangedFiles(repo.prUrl);
+  for (const repo of checked) {
+    const files = prChangedFiles(repo.prUrl, exec);
     if (files === null || touchesMigration(files)) holdRepos.push(repo.repoSlug);
   }
 
@@ -1256,8 +1280,9 @@ async function handleAwaitingMerge(entry: PipelineTask, repos: PipelineRepo[], n
   const merged: string[] = [];
   const elapsed = stageElapsedMs(entry.stageEnteredAt, now);
   // Every repo's base is checked before any merges, so a task across
-  // several repos is never left half merged by the guard.
-  const unmerged = repos.filter((repo) => !prIsMerged(repo.prUrl));
+  // several repos is never left half merged by the guard. A PR closed without
+  // merging was dropped, and the CI stage skipped it too.
+  const unmerged = repos.filter((repo) => !["MERGED", "CLOSED"].includes(fetchPrState(repo.prUrl) ?? ""));
   for (const repo of unmerged) {
     const guard = checkMergeBase(repo.prUrl, orgForPr(repo.prUrl, entry.localPath), repo.repoSlug, run, repo.baseBranch ?? null);
     if (guard) return guard;

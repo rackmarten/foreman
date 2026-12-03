@@ -120,6 +120,11 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
   a slow runner is no longer read as a CI failure.
 
 ### Fixed
+- The CI stage checks only a task's PRs that are still open. A task sent
+  back for a fix after some of its PRs merged no longer parks in `rework`
+  with "could not read the head of <branch>" for a merged PR whose branch
+  was deleted on merge; once every open PR is green it moves on as usual.
+  The merge stage likewise skips a PR that was closed without merging.
 - `work` exits quietly (exit code 0) when the reader of its stdout closes
   early, as in `work task show <id> | head -1`, instead of crashing with an
   unhandled `write EPIPE` stack trace.
