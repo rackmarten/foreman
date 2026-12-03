@@ -4,12 +4,42 @@
 // this org - reached over the tailnet hostname directly, not through
 // reverse-proxy.
 
+import { userInfo } from "node:os";
 import { SseParser, type SseEvent } from "./sse.js";
 import type { ReasoningEffort } from "./agent-settings.js";
 
 const BASE_URL = process.env.PINBOARD_URL ?? "http://pinboard:8095";
 // Pinboard PINBOARD_URL is the origin; the JSON API lives under /api.
 const API_URL = `${BASE_URL}/api`;
+
+// Who pinboard counts a call as: `x-pinboard-actor: <type>:<name>` goes on
+// every request, for pinboard's usage tracking and for the journal's
+// attribution of writes that carry no actor of their own. The `work` CLI is
+// the agent it runs for (WORK_ACTOR_TYPE/WORK_ACTOR_NAME, which foreman sets
+// for every agent it spawns), else an agent named after the OS user inside a
+// Claude Code session (CLAUDECODE), else the person running it. foreman's
+// own services replace it with setPinboardActor("foreman", "<service>").
+export function defaultPinboardActor(env: NodeJS.ProcessEnv = process.env, username = () => userInfo().username): string {
+  if (env.WORK_ACTOR_TYPE) return `${env.WORK_ACTOR_TYPE}:${env.WORK_ACTOR_NAME ?? username()}`;
+  return `${env.CLAUDECODE ? "agent" : "human"}:${username()}`;
+}
+
+let pinboardActor: string | null = null;
+
+export function setPinboardActor(actorType: string, actorName: string): void {
+  pinboardActor = `${actorType}:${actorName}`;
+}
+
+export function pinboardActorHeader(): string {
+  pinboardActor ??= defaultPinboardActor();
+  return pinboardActor;
+}
+
+// fetch with the actor header added; a caller's own x-pinboard-actor wins.
+function pinboardFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const headers = { "x-pinboard-actor": pinboardActorHeader(), ...(init.headers as Record<string, string> | undefined) };
+  return fetch(url, { ...init, headers });
+}
 
 // the three stages that hand a task back to an agent rather than
 // to a human. pinboard refuses a handback to `queued` that carries no reason,
@@ -212,7 +242,7 @@ export interface Handoff {
 }
 
 async function get<T>(path: string): Promise<T> {
-  const resp = await fetch(`${API_URL}${path}`);
+  const resp = await pinboardFetch(`${API_URL}${path}`);
   if (!resp.ok) {
     throw new Error(`${API_URL}${path} -> ${resp.status} ${resp.statusText}`);
   }
@@ -220,7 +250,7 @@ async function get<T>(path: string): Promise<T> {
 }
 
 async function post<T>(path: string, body: unknown): Promise<T> {
-  const resp = await fetch(`${API_URL}${path}`, {
+  const resp = await pinboardFetch(`${API_URL}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -236,7 +266,7 @@ async function post<T>(path: string, body: unknown): Promise<T> {
 // outcome (the task is leased to a live run), not a hard failure - callers
 // branch on resp.status themselves rather than getting an exception.
 async function patch<T>(path: string, body: unknown): Promise<{ status: number; data: T }> {
-  const resp = await fetch(`${API_URL}${path}`, {
+  const resp = await pinboardFetch(`${API_URL}${path}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -252,7 +282,7 @@ async function patch<T>(path: string, body: unknown): Promise<{ status: number; 
 // set) rather than a hard delete, so this returns the updated row like the
 // others rather than nothing.
 async function del<T>(path: string): Promise<T> {
-  const resp = await fetch(`${API_URL}${path}`, { method: "DELETE" });
+  const resp = await pinboardFetch(`${API_URL}${path}`, { method: "DELETE" });
   if (!resp.ok) {
     const detail = await resp.text().catch(() => "");
     throw new Error(`${API_URL}${path} -> ${resp.status} ${resp.statusText}${detail ? `: ${detail}` : ""}`);
@@ -263,7 +293,7 @@ async function del<T>(path: string): Promise<T> {
 // For endpoints that answer 204 No Content, where post()/del() would choke
 // parsing an empty body as JSON.
 async function sendNoContent(method: string, path: string, body?: unknown): Promise<void> {
-  const resp = await fetch(`${API_URL}${path}`, {
+  const resp = await pinboardFetch(`${API_URL}${path}`, {
     method,
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -522,7 +552,7 @@ export async function claimTaskWithLease(
   actor: Actor,
   leaseSeconds: number,
 ): Promise<{ leased: true; task: Task } | { leased: false; reason: string; leaseExpiresAt?: string }> {
-  const resp = await fetch(`${API_URL}/tasks/${taskId}/claim`, {
+  const resp = await pinboardFetch(`${API_URL}/tasks/${taskId}/claim`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...actor, leaseSeconds }),
@@ -1012,7 +1042,7 @@ export function createChatThread(input: CreateChatThreadInput): Promise<ChatThre
 // than throwing, since "no thread yet" is a normal, common outcome for
 // both `work task ask` (create one) and the runner's own pause check.
 export async function getTaskChatThread(taskId: number): Promise<ChatThread | null> {
-  const resp = await fetch(`${API_URL}/tasks/${taskId}/chat-thread`);
+  const resp = await pinboardFetch(`${API_URL}/tasks/${taskId}/chat-thread`);
   if (resp.status === 404) return null;
   if (!resp.ok) throw new Error(`${API_URL}/tasks/${taskId}/chat-thread -> ${resp.status} ${resp.statusText}`);
   return resp.json() as Promise<ChatThread>;
@@ -1310,7 +1340,7 @@ export async function subscribeChatStream(
   opts: { signal?: AbortSignal; threadId?: number } = {},
 ): Promise<void> {
   const qs = opts.threadId === undefined ? "" : `?threadId=${opts.threadId}`;
-  const resp = await fetch(`${API_URL}/chat/stream${qs}`, {
+  const resp = await pinboardFetch(`${API_URL}/chat/stream${qs}`, {
     headers: { accept: "text/event-stream" },
     signal: opts.signal,
   });
@@ -1339,7 +1369,7 @@ export async function subscribeChatStream(
 // the releases view (see releases.ts). These routes answer 204
 // for "nothing to return", which the json helpers above cannot parse.
 async function send(method: string, path: string, body: unknown): Promise<Response> {
-  const resp = await fetch(`${API_URL}${path}`, {
+  const resp = await pinboardFetch(`${API_URL}${path}`, {
     method,
     headers: { "Content-Type": "application/json", "x-pinboard-actor": "agent:foreman-releases" },
     body: JSON.stringify(body),
@@ -1380,7 +1410,7 @@ export async function finishDeployRequest(id: number, ok: boolean, output: strin
 export type HealthStatus = "failing" | "recovered";
 
 export async function reportHealth(report: { check: string; status: HealthStatus; project: string; detail: string | null }): Promise<void> {
-  const resp = await fetch(`${API_URL}/health/report`, {
+  const resp = await pinboardFetch(`${API_URL}/health/report`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-pinboard-actor": "system:foreman" },
     body: JSON.stringify(report),

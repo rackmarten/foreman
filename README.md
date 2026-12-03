@@ -261,6 +261,16 @@ Around that, the LXC is still the operator's bare-metal base of operations:
   provenance (`WORK_ACTOR_TYPE`/`WORK_ACTOR_NAME` env vars, default
   `human`/the OS username) onto a `task_events` row, per
   pinboard-initial-idea.md's "Agent Users / Provenance".
+  Every call to pinboard, reads included, also names its caller in
+  `x-pinboard-actor: <type>:<name>`, which pinboard's usage tracking
+  records: the same `WORK_ACTOR_TYPE`/`WORK_ACTOR_NAME` when set (every
+  agent foreman spawns), else `agent:<OS user>` inside a Claude Code
+  session (`CLAUDECODE`), else `human:<OS user>`. foreman's own services
+  send `foreman:dispatcher` (`work dispatch`), `foreman:chat` (`work chat
+  poll|watch|daemon`), `foreman:pipeline` (`work pipeline poll|watch`) and
+  `foreman:releases` (`work releases probe|deploy-next`); the releases
+  writes and health reports keep the names they already sent
+  (`agent:foreman-releases`, `system:foreman`).
   `work journal reworks [--since=<Nd|ISO date>] [--until=] [--project=]`
   lists every move into rework in the window (default 7 days), newest
   first, with who moved it, the journal reason or the comment posted with

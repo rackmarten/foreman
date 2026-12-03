@@ -8,6 +8,13 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
 ## [Unreleased]
 
 ### Changed
+- Every call to pinboard sends `x-pinboard-actor`, so pinboard's usage
+  tracking can tell callers apart: the agent a `work` command runs for
+  (`WORK_ACTOR_TYPE`/`WORK_ACTOR_NAME`), an agent inside a Claude Code
+  session, or the person running it, and `foreman:<service>` for the
+  dispatcher, chat, pipeline and releases services. A write without an
+  actor of its own is now attributed to that caller in pinboard's journal
+  instead of `system/api`.
 - Agent runs and chat turns opt out of Claude Code telemetry
   (`CLAUDE_CODE_ENABLE_TELEMETRY=0`, in both the spawn env and the
   `--settings`/SDK settings, which outrank the run user's `settings.json`).

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { moveToReview, parseChatStreamEvent, subscribeChatStream, type ChatStreamEvent } from "./pinboard.js";
+import {
+  defaultPinboardActor,
+  getTaskChatThread,
+  moveToReview,
+  parseChatStreamEvent,
+  setPinboardActor,
+  subscribeChatStream,
+  type ChatStreamEvent,
+} from "./pinboard.js";
 
 test("parses a human_message event", () => {
   assert.deepEqual(parseChatStreamEvent({ event: "human_message", data: '{"threadId":4,"message":"hi"}' }), {
@@ -195,4 +203,28 @@ test("moveToReview goes through the pipeline, and PATCHes only when an older pin
   calls.length = 0;
   await assert.rejects(moveToReview(1, actor, { advance: pulledOut, setStatus }), /'rework' to 'review'/);
   assert.deepEqual(calls, []);
+});
+
+test("defaultPinboardActor: the agent foreman runs, a Claude Code session, else the person", () => {
+  const user = () => "alice";
+  assert.equal(defaultPinboardActor({ WORK_ACTOR_TYPE: "agent", WORK_ACTOR_NAME: "foreman-runner" }, user), "agent:foreman-runner");
+  assert.equal(defaultPinboardActor({ WORK_ACTOR_TYPE: "agent" }, user), "agent:alice");
+  assert.equal(defaultPinboardActor({ CLAUDECODE: "1" }, user), "agent:alice");
+  assert.equal(defaultPinboardActor({}, user), "human:alice");
+});
+
+test("every pinboard call names its actor, a service's own name once set", async () => {
+  const original = globalThis.fetch;
+  const seen: string[] = [];
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    seen.push((init?.headers as Record<string, string>)["x-pinboard-actor"]);
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  try {
+    setPinboardActor("foreman", "dispatcher");
+    await getTaskChatThread(1);
+    assert.deepEqual(seen, ["foreman:dispatcher"]);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
