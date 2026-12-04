@@ -104,7 +104,7 @@ describe("PinboardWatchdog", () => {
     assert.equal(alerts.length, 1);
     assert.match(alerts[0], /^pinboard is down: .*10 min.*repair run is starting/);
     assert.equal(repairs, 1);
-    assert.ok(logs.includes("pinboard-watchdog: repair would start"));
+    assert.ok(logs.includes("pinboard-watchdog: repair run starting"));
   });
 
   it("allows at most two repair runs per 24h, across restarts", async () => {

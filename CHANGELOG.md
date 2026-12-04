@@ -49,6 +49,17 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
   old mirror and warns.
 
 ### Added
+- When pinboard has been down for 10 minutes, the watchdog starts one
+  bounded Claude Code repair run: a worktree of pinboard's workspace clone,
+  the first enabled license from the last license list the dispatcher saw,
+  and a fixed prompt with the deploy declaration, the last commit on main
+  and the last health-check output. It may read logs, restart, redeploy or
+  revert the last commit and push; a deny hook refuses volume and data
+  directory access, down-migrations, deletes, force pushes and any other
+  host or service. One run per outage, at most 2 a day, $5 and 30 minutes
+  each. ntfy reports its start and end, and once pinboard answers again the
+  run is filed as a `Repair run: <outcome>` task in review.
+  `PINBOARD_REPAIR=off` turns repair runs off.
 - `work now [--json]` lists every active story by project, waiting-on-a-human
   first: progress, interactive cost, running children, what waits on a human
   (review, open ask, human task), the next child and the latest interactive
