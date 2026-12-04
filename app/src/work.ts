@@ -51,6 +51,7 @@ import {
   type Task,
   type TaskRelation,
   type UpdateTaskInput,
+  setPinboardActor,
 } from "./pinboard.js";
 import { DEFAULT_DISPATCH_INTERVAL_SECONDS, DEFAULT_RUN_OPTIONS, cloneRelatedRepoMidRun, runDispatchLoop, runTask } from "./runner.js";
 import { currentBranch } from "./workdir.js";
@@ -1129,8 +1130,20 @@ async function chatDaemon(): Promise<void> {
   await runChatDaemon(controller.signal);
 }
 
+// foreman's own long-running services, which pinboard counts as `foreman`
+// rather than as the person or agent a `work` command runs for.
+export function foremanService(group: string | undefined, action: string | undefined): string | null {
+  if (group === "dispatch") return "dispatcher";
+  if (group === "chat" && (action === "poll" || action === "watch" || action === "daemon")) return "chat";
+  if (group === "pipeline" && (action === "poll" || action === "watch")) return "pipeline";
+  if (group === "releases" && (action === "probe" || action === "deploy-next")) return "releases";
+  return null;
+}
+
 async function main(): Promise<void> {
   const [group, action, ...rest] = process.argv.slice(2);
+  const service = foremanService(group, action);
+  if (service) setPinboardActor("foreman", service);
 
   if (group === "root") {
     process.exitCode = await runRoot(

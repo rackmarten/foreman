@@ -18,6 +18,7 @@ import {
   formatRework,
   parseSince,
   reasonComment,
+  foremanService,
 } from "./work.js";
 import type { Comment, Handoff, JournalEvent, Project, Task, TaskRelation } from "./pinboard.js";
 
@@ -293,4 +294,13 @@ test("formatRework prints the move, its reason, the handoff before it and the la
       "  latest handoff, completed: fixed lint, added a rule",
     ].join("\n"),
   );
+});
+
+test("foremanService: the dispatcher, chat, pipeline and releases services, not a person's commands", () => {
+  assert.equal(foremanService("dispatch", undefined), "dispatcher");
+  assert.equal(foremanService("chat", "daemon"), "chat");
+  assert.equal(foremanService("pipeline", "watch"), "pipeline");
+  assert.equal(foremanService("releases", "deploy-next"), "releases");
+  assert.equal(foremanService("task", "list"), null);
+  assert.equal(foremanService("usage", "observe"), null);
 });
