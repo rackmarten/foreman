@@ -5,11 +5,13 @@
 // A probe counts as failing when either GET /health or GET /api/plan (a plain
 // read that needs the database) does not answer 2xx. A failure that lasts
 // PINBOARD_WATCHDOG_OUTAGE_MINUTES (default 10) without a single good probe in
-// between is an outage: one ntfy alert, and one call of the repair hook if the
-// bounds allow it (one run per outage, at most PINBOARD_WATCHDOG_MAX_RUNS_PER_DAY
-// in a rolling 24h). The hook is a no-op for now; the watchdog only logs
-// `repair would start`. When pinboard answers again after an outage, a second
-// ntfy says so and a pending record is kept for turning into a pinboard task.
+// between is an outage: one ntfy alert, and one repair run (pinboard-repair.ts)
+// if the bounds allow it (one run per outage, none while another is still
+// going, at most PINBOARD_WATCHDOG_MAX_RUNS_PER_DAY in a rolling 24h;
+// PINBOARD_REPAIR=off turns runs off). When pinboard answers again after an
+// outage, a second ntfy says so and a pending record is kept until the run's
+// result can be filed as a pinboard task (once the run has ended and pinboard
+// answers).
 //
 // State lives in a JSON file under HOME (so under /app/state in the
 // container), so a restart neither forgets an outage in progress nor resets
@@ -18,6 +20,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { advancePipeline, claimTask, createTask, listProjects } from "./pinboard.js";
+import { interruptedRun, repairConfig, reportRecovery, runRepair, type RepairRunResult } from "./pinboard-repair.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HEARTBEAT_MS = 60 * 60 * 1000;
@@ -31,6 +35,8 @@ export interface WatchdogConfig {
   intervalMs: number;
   outageMs: number;
   maxRunsPerDay: number;
+  // false with PINBOARD_REPAIR=off: outages are still alerted, no run starts.
+  repairEnabled?: boolean;
   probeTimeoutMs: number;
   statePath: string;
   ntfy: { url: string; topic: string; token: string } | null;
@@ -42,9 +48,13 @@ export interface RecoveryRecord {
   minutes: number;
   repair: RepairDecision;
   lastError: string | null;
+  // The run's result, once it has ended; null while it is still going.
+  run?: RepairRunResult | null;
+  // The pinboard task it was filed as, once created.
+  taskId?: number | null;
 }
 
-export type RepairDecision = "pending" | "started" | "bounded";
+export type RepairDecision = "pending" | "started" | "bounded" | "busy" | "disabled";
 
 export interface WatchdogState {
   // Start of the current unbroken run of failed probes, null while healthy.
@@ -57,6 +67,8 @@ export interface WatchdogState {
   repair: RepairDecision;
   // Repair runs started in the last 24h, oldest first.
   runs: string[];
+  // The result of the current outage's run, if it ended before the outage did.
+  currentRun: RepairRunResult | null;
   // Outages that ended and have not been written up as a pinboard task yet.
   pending: RecoveryRecord[];
 }
@@ -66,7 +78,10 @@ export interface RepairContext {
   lastError: string | null;
 }
 
-export type RepairHook = (ctx: RepairContext) => void | Promise<void>;
+// Resolves with the run's result, or nothing when no run happened.
+export type RepairHook = (ctx: RepairContext) => RepairRunResult | void | Promise<RepairRunResult | void>;
+// Files an ended run as a pinboard task once pinboard answers again.
+export type RecoveryReporter = (record: RecoveryRecord, run: RepairRunResult) => Promise<unknown>;
 export type Probe = () => Promise<string | null>;
 export type Notifier = (title: string, message: string, priority?: number) => Promise<void>;
 
@@ -74,6 +89,8 @@ export interface WatchdogDeps {
   probe: Probe;
   notify: Notifier;
   repair: RepairHook;
+  // Without one, pending records are only kept in the state file.
+  report?: RecoveryReporter;
   now: () => number;
   log: (message: string) => void;
 }
@@ -87,6 +104,7 @@ export function emptyState(): WatchdogState {
     outageAlerted: false,
     repair: "pending",
     runs: [],
+    currentRun: null,
     pending: [],
   };
 }
@@ -171,16 +189,17 @@ export function ntfyNotifier(
   };
 }
 
-// Filled in by the repair run; until then an outage only logs.
 export const noopRepair: RepairHook = () => {};
 
 export class PinboardWatchdog {
   private state: WatchdogState;
   private okSinceHeartbeat = 0;
   private lastHeartbeat: number;
+  // The outage (its failingSince) whose repair run is going in this process.
+  private activeRepair: string | null = null;
 
   constructor(
-    private readonly config: Pick<WatchdogConfig, "intervalMs" | "outageMs" | "maxRunsPerDay" | "statePath">,
+    private readonly config: Pick<WatchdogConfig, "intervalMs" | "outageMs" | "maxRunsPerDay" | "statePath" | "repairEnabled">,
     private readonly deps: WatchdogDeps,
   ) {
     this.state = loadState(config.statePath);
@@ -202,8 +221,12 @@ export class PinboardWatchdog {
     }
     s.lastProbeAt = new Date(now).toISOString();
 
-    if (error === null) await this.onHealthy(now);
-    else await this.onFailing(now, error);
+    if (error === null) {
+      await this.onHealthy(now);
+      await this.flushPending();
+    } else {
+      await this.onFailing(now, error);
+    }
     this.save();
     this.heartbeat(now, error === null);
   }
@@ -236,10 +259,13 @@ export class PinboardWatchdog {
     }
     if (!s.outageAlerted) {
       const minutes = Math.round((now - startedAt) / 60_000);
-      const repair =
-        s.repair === "started"
-          ? "A repair run is starting."
-          : `No repair run: ${this.config.maxRunsPerDay} already ran in the last 24h.`;
+      const repair = {
+        pending: "",
+        started: "A repair run is starting.",
+        bounded: `No repair run: ${this.config.maxRunsPerDay} already ran in the last 24h.`,
+        busy: "No repair run: the previous one is still going.",
+        disabled: "Repair runs are off (PINBOARD_REPAIR=off).",
+      }[s.repair];
       try {
         await this.deps.notify("pinboard is down", `pinboard has failed its health check for ${minutes} min (${error}). ${repair}`, 5);
         s.outageAlerted = true;
@@ -251,6 +277,15 @@ export class PinboardWatchdog {
 
   private decideRepair(now: number): void {
     const s = this.state;
+    if (this.config.repairEnabled === false) {
+      s.repair = "disabled";
+      return;
+    }
+    if (this.activeRepair) {
+      s.repair = "busy";
+      this.deps.log(`pinboard-watchdog: repair skipped, the run for the outage from ${this.activeRepair} is still going`);
+      return;
+    }
     s.runs = s.runs.filter((t) => now - Date.parse(t) < DAY_MS);
     if (s.runs.length >= this.config.maxRunsPerDay) {
       s.repair = "bounded";
@@ -260,13 +295,59 @@ export class PinboardWatchdog {
     s.repair = "started";
     s.runs.push(new Date(now).toISOString());
     this.save();
-    this.deps.log("pinboard-watchdog: repair would start");
+    this.deps.log("pinboard-watchdog: repair run starting");
     const ctx: RepairContext = { outageStartedAt: s.failingSince!, lastError: s.lastError };
+    this.activeRepair = ctx.outageStartedAt;
     // Not awaited: a repair run can take far longer than a poll interval, and
     // the loop has to keep probing to notice the recovery.
     Promise.resolve()
       .then(() => this.deps.repair(ctx))
-      .catch((err) => this.deps.log(`pinboard-watchdog: repair hook failed: ${err instanceof Error ? err.message : String(err)}`));
+      .then((result) => {
+        if (result) this.attachRun(ctx.outageStartedAt, result);
+      })
+      .catch((err) => this.deps.log(`pinboard-watchdog: repair hook failed: ${err instanceof Error ? err.message : String(err)}`))
+      .finally(() => {
+        this.activeRepair = null;
+      });
+  }
+
+  // A run's result goes to its outage: the current one if it is still going,
+  // else the pending record pinboard's recovery left.
+  private attachRun(outageStartedAt: string, result: RepairRunResult): void {
+    const s = this.state;
+    const record = s.pending.find((p) => p.startedAt === outageStartedAt);
+    if (record) record.run = result;
+    else if (s.failingSince === outageStartedAt) s.currentRun = result;
+    else this.deps.log(`pinboard-watchdog: no outage from ${outageStartedAt} left to record the repair run on`);
+    this.save();
+  }
+
+  // Files each ended run as a pinboard task. Records without a run are only
+  // dropped (their ntfy already went out); a run still going waits; one that
+  // never reported back (foreman restarted) is filed as interrupted. A report
+  // that fails is retried on the next healthy probe.
+  private async flushPending(): Promise<void> {
+    const report = this.deps.report;
+    const s = this.state;
+    if (!report || s.pending.length === 0) return;
+    const keep: RecoveryRecord[] = [];
+    for (const record of s.pending) {
+      if (record.repair !== "started") continue;
+      if (!record.run && this.activeRepair === record.startedAt) {
+        keep.push(record);
+        continue;
+      }
+      const run = (record.run ??= interruptedRun(record));
+      try {
+        await report(record, run);
+        this.deps.log(`pinboard-watchdog: repair run for the outage from ${record.startedAt} filed in pinboard`);
+      } catch (err) {
+        this.deps.log(`pinboard-watchdog: could not file the repair run yet: ${err instanceof Error ? err.message : String(err)}`);
+        keep.push(record);
+      }
+    }
+    s.pending = keep;
+    this.save();
   }
 
   private async onHealthy(now: number): Promise<void> {
@@ -281,6 +362,7 @@ export class PinboardWatchdog {
         minutes,
         repair: s.repair,
         lastError: s.lastError,
+        run: s.currentRun,
       });
       this.deps.log(`pinboard-watchdog: pinboard is back after ${minutes} min`);
       try {
@@ -296,6 +378,7 @@ export class PinboardWatchdog {
     s.outageDeclaredAt = null;
     s.outageAlerted = false;
     s.repair = "pending";
+    s.currentRun = null;
   }
 
   // One line an hour while healthy, so the log shows the watchdog is alive.
@@ -332,17 +415,25 @@ export function startPinboardWatchdog(signal: AbortSignal, env: NodeJS.ProcessEn
     return Promise.resolve();
   }
   const config = watchdogConfig(env);
+  const repair = repairConfig(env);
   const log = (message: string): void => console.log(message);
-  const watchdog = new PinboardWatchdog(config, {
-    probe: httpProbe(config.baseUrl, config.probeTimeoutMs),
-    notify: ntfyNotifier(config.ntfy, log),
-    repair: noopRepair,
-    now: Date.now,
-    log,
-  });
+  const notify = ntfyNotifier(config.ntfy, log);
+  const watchdog = new PinboardWatchdog(
+    { ...config, repairEnabled: repair.enabled },
+    {
+      probe: httpProbe(config.baseUrl, config.probeTimeoutMs),
+      notify,
+      repair: repair.enabled ? (ctx) => runRepair(ctx, { config: repair, notify, log, now: Date.now }) : noopRepair,
+      report: (record, run) =>
+        reportRecovery(record, run, { client: { listProjects, createTask, claimTask, advancePipeline }, notify, projectSlug: repair.projectSlug }),
+      now: Date.now,
+      log,
+    },
+  );
   log(
     `pinboard-watchdog: polling ${config.baseUrl}/health and /api/plan every ${config.intervalMs / 1000}s, ` +
-      `outage after ${config.outageMs / 60_000} min, ntfy ${config.ntfy ? `topic ${config.ntfy.topic}` : "not configured (log only)"}`,
+      `outage after ${config.outageMs / 60_000} min, ntfy ${config.ntfy ? `topic ${config.ntfy.topic}` : "not configured (log only)"}, ` +
+      `repair runs ${repair.enabled ? `on (${repair.repoPath ?? "no pinboard checkout found"})` : "off"}`,
   );
   return watchdog.run(signal);
 }

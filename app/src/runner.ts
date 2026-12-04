@@ -100,6 +100,7 @@ import {
 import { githubOrgFromUrl, isPublicOrg, isPublicRepo, repoOrgFor, withRetry } from "./pipeline.js";
 import { formatLeakComment, LEAK_PATTERNS_FILE, LeakBlockedError, leakGateForPush } from "./leak-gate.js";
 import { pendingQuestion } from "./ask.js";
+import { saveLastKnownLicenses } from "./last-known-config.js";
 import { ROOT_ACCESS_LABEL, ROOT_SET_KEYS, rootWaitActive } from "./root.js";
 
 // see work.ts's WORKSPACE_ROOT for why this moved up one level -
@@ -2704,7 +2705,10 @@ export async function dispatchOnce(
   // call answered for pinboard's default license - which is what happened
   // before this task - both gated the wrong budget and meant a second seat
   // could never start anything of its own.
-  const licenses = (await listLicenses()).filter((l) => l.enabled);
+  const allLicenses = await listLicenses();
+  // what the pinboard repair run picks its seat from while pinboard is down.
+  saveLastKnownLicenses(allLicenses);
+  const licenses = allLicenses.filter((l) => l.enabled);
   // An empty list can only mean a pinboard older than #150; keep the loop
   // working by asking once with no seat in mind, exactly as it used to.
   const seats: (number | undefined)[] = licenses.length > 0 ? licenses.map((l) => l.id) : [undefined];

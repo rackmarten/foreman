@@ -78,6 +78,7 @@ optional. The variables, by who reads them:
 | `FOREMAN_HOST_SSH`, `HOUSEKEEPING_SCHEDULE`, `CLAUDE_RULES_SCHEDULE` | No | `deploy.sh` when foreman deploys itself, cron schedules |
 | `NTFY_URL`, `NTFY_TOKEN_PINBOARD` | No (without both, the pinboard watchdog only logs) | Pinboard watchdog alerts; `PINBOARD_WATCHDOG_NTFY_TOKEN_VAR` names a different token variable |
 | `PINBOARD_WATCHDOG`, `PINBOARD_WATCHDOG_INTERVAL_SECONDS`, `PINBOARD_WATCHDOG_OUTAGE_MINUTES`, `PINBOARD_WATCHDOG_MAX_RUNS_PER_DAY`, `PINBOARD_WATCHDOG_NTFY_TOPIC`, `PINBOARD_WATCHDOG_STATE_FILE` | No (`off` disables it; defaults 30, 10, 2, `pinboard`, `~/.foreman/pinboard-watchdog.json`) | Pinboard watchdog ("Pinboard watchdog" below) |
+| `PINBOARD_REPAIR`, `PINBOARD_REPAIR_REPO`, `PINBOARD_REPAIR_PROJECT`, `FOREMAN_LAST_KNOWN_CONFIG` | No (`off` disables repair runs only; defaults: a `pinboard` checkout in the workspace, `pinboard`, `~/.foreman/last-known-config.json`) | Pinboard repair run ("When pinboard is down" below) |
 
 Bootstrap-only (environment of `scripts/bootstrap-container-state.sh`, not
 `.env`): `SSH_KEY`, `GIT_USER_NAME`, `GIT_USER_EMAIL`, `SEED_HOME`,
@@ -1088,14 +1089,13 @@ Around that, the LXC is still the operator's bare-metal base of operations:
   as failing. After `PINBOARD_WATCHDOG_OUTAGE_MINUTES` (10) of failures with
   no good probe in between it declares an outage: one ntfy push
   (`POST $NTFY_URL/<topic>`, bearer token, topic `pinboard` by default) and,
-  if the bounds allow, one call of the repair hook. Bounds: one run per
-  outage, at most `PINBOARD_WATCHDOG_MAX_RUNS_PER_DAY` (2) in a rolling 24h.
-  The hook does nothing yet; the log shows `pinboard-watchdog: repair would
-  start`. When pinboard answers again it pushes `pinboard is back after N
-  min` and appends a record to the state file's `pending` list (start, end,
-  minutes, whether a run started, last error), for a later step to turn into
-  a pinboard task. State (failure start, outage flags, run timestamps,
-  pending records) is in `~/.foreman/pinboard-watchdog.json`, so a restart
+  if the bounds allow, one repair run ("When pinboard is down" below).
+  When pinboard answers again it pushes `pinboard is back after N min` and
+  appends a record to the state file's `pending` list (start, end, minutes,
+  whether a run started, last error, the run's result once it has ended),
+  which is turned into a pinboard task and then dropped. State (failure
+  start, outage flags, run timestamps, pending records) is in
+  `~/.foreman/pinboard-watchdog.json`, so a restart
   keeps an outage in progress and the daily run count. A gap of more than 5
   intervals between probes (foreman itself was down) restarts the failure
   timer. Without `NTFY_URL` and the token, each push is only logged. While
@@ -1115,6 +1115,68 @@ Around that, the LXC is still the operator's bare-metal base of operations:
   cost estimate (2x the estimate, floored at $2, capped at $10). An explicit
   `--budget-usd` from the operator still wins. `DEFAULT_RUN_OPTIONS.budgetUsd`
   survives only as the fallback for callers that never reach the gate.
+
+## When pinboard is down
+
+Everything foreman does goes through pinboard, so a pinboard outage stops
+the dispatcher, the pipeline and every alert that would say so. Two pieces
+cover it, both in the dispatch process.
+
+**The watchdog** (`app/src/pinboard-watchdog.ts`, "Pinboard watchdog"
+above) probes `GET /health` and `GET /api/plan` every 30s. Either failing
+counts as down; 10 minutes of failures with no good probe between them is
+an outage, announced once over ntfy (`pinboard is down`).
+
+**The repair run** (`app/src/pinboard-repair.ts`) is one unattended Claude
+Code session the watchdog starts for that outage, without a task row since
+pinboard can't hold one:
+
+- **Where:** a detached worktree of pinboard's workspace clone at
+  `origin/main`, in `$WORK_TASK_ROOT/pinboard-repair-<time>`. The clone is
+  `PINBOARD_REPAIR_REPO` (absolute, or relative to the workspace root), else
+  the first `<org>/pinboard` checkout in the workspace.
+- **Who pays:** the first enabled license in the last license list the
+  dispatcher saw (`~/.foreman/last-known-config.json`, rewritten whenever
+  that list changes; names and `tokenEnvVar` only, never a token), else the
+  install-wide credential, same rules as a task run (`spawn-env.ts`).
+- **What it is told:** a fixed prompt with the repo path, pinboard's deploy
+  declaration and the hosts it names, the last commit on main with its time
+  (normally what the last deploy shipped) and the recent log, and the last
+  health-check output.
+- **What it may do:** read logs and container state on pinboard's host,
+  `docker compose restart`, redeploy pinboard with the workspace's
+  `deploy-service.sh <pinboard>`, or `git revert` the last commit on main,
+  push (never force) and redeploy.
+- **What it may never do:** touch the postgres data directory or any docker
+  volume, run a down-migration or write to the database, delete anything,
+  force-push, change another service or act on another host. This is
+  enforced, not only asked for: `Write`/`Edit` and the coarse cases are in
+  `--disallowedTools`, and a PreToolUse hook (`permission-gate.ts`'s repair
+  mode) denies any Bash command matching the never list anywhere in its
+  text (so also inside `ssh host "..."`), any `ssh` or `scheme://` URL whose
+  host is not one of pinboard's deploy hosts or its `PINBOARD_URL` host, and
+  `deploy-service.sh` for anything but pinboard. A denial is final; the run
+  has no one to ask.
+- **Limits:** one run per outage, none while the previous one is still
+  going, at most 2 in a rolling 24h (`PINBOARD_WATCHDOG_MAX_RUNS_PER_DAY`),
+  each capped at $5 (`--max-budget-usd`) and 30 minutes (then SIGTERM,
+  SIGKILL). The budget and the timeout are constants on purpose.
+- **Reporting:** ntfy on the watchdog's topic when the outage is declared,
+  when the run starts and when it ends (`pinboard repair run: fixed`, `not
+  fixed`, `timed out`, `failed` or `could not start`, with its summary, cost
+  and any commits it pushed). Once pinboard answers again and the run has
+  ended, foreman files a task in the `PINBOARD_REPAIR_PROJECT` project
+  (`pinboard` by default) titled `Repair run: <outcome>`, executor human, in
+  `review`: the outage window, what the run found, each thing it did, the
+  commands it ran, commits pushed to main, cost and duration. A run foreman
+  lost to its own restart is filed as `interrupted`. If filing fails it is
+  retried on the next healthy probe, without a second task.
+- **Afterwards:** the worktree is removed, unless it holds commits that never
+  reached origin, which the task then names.
+
+To turn repair runs off and keep the alerts, set `PINBOARD_REPAIR=off` in
+`.env`; `PINBOARD_WATCHDOG=off` turns off both. Restart the dispatch
+service after either (`./scripts/deploy.sh`).
 
 ## Public repositories
 

@@ -118,6 +118,147 @@ export function hookOutput(decision: GateDecision): string | null {
   });
 }
 
+// The pinboard repair run's hard deny list (pinboard-repair.ts). That run is
+// unattended, so there is nobody to ask: anything here is refused outright
+// with `permissionDecision: "deny"`, which holds under bypassPermissions.
+//
+// Unlike the always-ask floor above, these match anywhere in the command, not
+// only at a command start: the repair run works over ssh, and the remote
+// command sits inside a quoted string (`ssh host "docker volume rm x"`). A
+// mention inside an echo is refused too, which costs an unattended run nothing.
+const ANY = String.raw`(?:^|[\s;&|(\x60'"])`;
+
+export const REPAIR_DENY_PATTERNS: { pattern: RegExp; reason: string }[] = [
+  { pattern: new RegExp(ANY + String.raw`(rm|rmdir|unlink|shred|wipefs|mkfs(\.\w+)?)(\s|$)`), reason: "deletes files" },
+  { pattern: /\s-delete\b/, reason: "deletes files" },
+  { pattern: /\bdocker\b[^;&|\n]*\bvolume\b/, reason: "touches a docker volume" },
+  { pattern: /\bdocker\b[^;&|\n]*\b(down|rm|rmi|kill|prune)\b/, reason: "stops or removes containers, images or volumes" },
+  { pattern: /\bdocker\s+(-H|--host|context)\b|\bDOCKER_HOST=/, reason: "points docker at another host" },
+  {
+    pattern: /\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(\s(--force\S*|--mirror|--delete|--prune|-[a-zA-Z]*[fd][a-zA-Z]*)(?=\s|$)|\s\+\S|\s:\S)/,
+    reason: "force-pushes or deletes a remote ref",
+  },
+  {
+    pattern: /\bgit\b[^;&|\n]*\b(clean|filter-branch|filter-repo|reset\s+--hard|branch\s+-[a-zA-Z]*[dD]|tag\s+-d|worktree\s+remove|update-ref\s+-d|reflog\s+expire)\b/,
+    reason: "deletes git history or files",
+  },
+  { pattern: /\b(migrat\w*)\b[\s:_-]*(down|rollback|undo|revert|reset|drop)\b|\bdrizzle-kit\s+drop\b/i, reason: "runs a down-migration" },
+  { pattern: /\b(drop\s+(table|database|schema|index)|truncate\s+table|truncate\s+\w|delete\s+from|insert\s+into|alter\s+table|update\s+\S+\s+set)\b/i, reason: "writes to the database" },
+  { pattern: /\b(dropdb|pg_resetwal|pg_ctl|initdb|pg_restore)\b/, reason: "acts on postgres itself" },
+  { pattern: /\/var\/lib\/postgresql|\bpg_?data\b|\bpostgres(ql)?[-_]?data\b|\/var\/lib\/docker\/volumes/i, reason: "touches the postgres data directory or docker volumes" },
+  { pattern: new RegExp(ANY + String.raw`(scp|sftp|rsync|pct|qm|telnet|nc|ncat|socat)(\s|$)`), reason: "acts on another machine" },
+  { pattern: /\bProxy(Command|Jump)\b|\bssh\b[^;&|\n]*\s-J\b/, reason: "reaches another host through a proxy" },
+  { pattern: /\b(reboot|shutdown|poweroff|halt)\b|\bsystemctl\s+[^|;&]*\b(stop|disable|mask|restart|reboot|poweroff)\b/, reason: "stops a machine or a system service" },
+  { pattern: new RegExp(ANY + String.raw`(ba|z|k|da)?sh\s+(?:-\S+\s+)*-[a-zA-Z]*c\b`), reason: "runs a nested shell whose command this check cannot inspect" },
+  { pattern: new RegExp(ANY + String.raw`eval\b`), reason: "evaluates a command this check cannot inspect" },
+];
+
+// Tools the repair run never gets: its allowed actions are restarts,
+// redeploys and a `git revert`, none of which edit a file by hand.
+export const REPAIR_DENIED_TOOLS = ["Write", "Edit", "NotebookEdit"];
+
+// ssh options that take a value, so the destination is the first word after them.
+const SSH_ARG_OPTS = new Set("bcDEeFIiJLlmOoPpQRSWw".split(""));
+
+// The host of every `ssh` destination in a command, `user@` and `:port` dropped.
+export function sshHosts(command: string): string[] {
+  const hosts: string[] = [];
+  // Only the `ssh ` itself is matched, so an ssh nested in another's remote
+  // command is still found on its own.
+  const re = new RegExp(ANY + String.raw`ssh\s+`, "g");
+  for (const match of command.matchAll(re)) {
+    const rest = command.slice(match.index + match[0].length).split(/[;&|\n]/)[0];
+    const words = rest.trim().split(/\s+/);
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i].replace(/^['"]|['"]$/g, "");
+      if (word.startsWith("-")) {
+        if (word.length === 2 && SSH_ARG_OPTS.has(word[1])) i++;
+        continue;
+      }
+      hosts.push(word.replace(/^ssh:\/\//, "").replace(/^[^@]*@/, "").replace(/[:/].*$/, ""));
+      break;
+    }
+  }
+  return hosts;
+}
+
+// The host of every scheme://host URL in a command.
+export function urlHosts(command: string): string[] {
+  return [...command.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/@'"]+@)?(\[[^\]]+\]|[^\s/:'"?#]+)/gi)].map((m) => m[1].toLowerCase());
+}
+
+export interface RepairScope {
+  // Every host the run may reach: pinboard's deploy hosts, the host of its URL.
+  hosts: string[];
+  // The one service `deploy-service.sh` may deploy.
+  service: string;
+}
+
+export interface RepairDecision {
+  deny: boolean;
+  reason?: string;
+}
+
+const LOCAL_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+
+export function evaluateRepair(toolName: string, toolInput: unknown, scope: RepairScope): RepairDecision {
+  if (REPAIR_DENIED_TOOLS.includes(toolName)) return { deny: true, reason: `${toolName} is not one of the repair run's actions` };
+  const command = commandOf(toolName, toolInput);
+  if (command === undefined) return { deny: false };
+  for (const { pattern, reason } of REPAIR_DENY_PATTERNS) {
+    if (pattern.test(command)) return { deny: true, reason };
+  }
+  const allowed = new Set([...scope.hosts, ...LOCAL_HOSTS].map((h) => h.toLowerCase()));
+  for (const host of [...sshHosts(command), ...urlHosts(command)]) {
+    if (!allowed.has(host.toLowerCase())) return { deny: true, reason: `acts on ${host}, which is not pinboard's host` };
+  }
+  for (const match of command.matchAll(/deploy-service\.sh\b([^;&|\n]*)/g)) {
+    const args = match[1].trim().split(/\s+/).filter(Boolean).map((a) => a.replace(/^['"]|['"]$/g, ""));
+    if (args.length !== 1 || args[0] !== scope.service) {
+      return { deny: true, reason: `deploy-service.sh may only redeploy ${scope.service}, with no options` };
+    }
+  }
+  return { deny: false };
+}
+
+export function repairHookOutput(decision: RepairDecision): string | null {
+  if (!decision.deny) return null;
+  return JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: `pinboard repair run deny list: ${decision.reason}`,
+    },
+  });
+}
+
+// The scope travels in the hook command's own env (see pinboard-repair.ts's
+// repairSettings), since the hook process gets nothing else from the run.
+export function repairScopeFromEnv(env: NodeJS.ProcessEnv): RepairScope {
+  return {
+    hosts: (env.PINBOARD_REPAIR_HOSTS ?? "").split(",").filter(Boolean),
+    service: env.PINBOARD_REPAIR_SERVICE ?? "pinboard",
+  };
+}
+
+if (process.env.PINBOARD_REPAIR_GATE_RUN === "1") {
+  let input = "";
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", (line) => (input += line));
+  rl.on("close", () => {
+    let output: string | null;
+    try {
+      const payload = JSON.parse(input) as { tool_name?: string; tool_input?: unknown };
+      output = repairHookOutput(evaluateRepair(payload.tool_name ?? "", payload.tool_input, repairScopeFromEnv(process.env)));
+    } catch {
+      // Unlike the chat floor, nobody is watching this run: a payload this
+      // can't read is refused rather than waved through.
+      output = repairHookOutput({ deny: true, reason: "the hook could not read this tool call" });
+    }
+    if (output) process.stdout.write(`${output}\n`);
+  });
+}
+
 if (process.env.CHAT_PERMISSION_GATE_RUN === "1") {
   let input = "";
   const rl = createInterface({ input: process.stdin });
