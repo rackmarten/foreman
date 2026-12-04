@@ -183,28 +183,42 @@ export const REPAIR_DISALLOWED_TOOLS = [
 
 const SHELL_SAFE = /^[A-Za-z0-9._:-]+$/;
 
-export function repairScope(facts: Pick<RepairFacts, "hosts" | "service" | "pinboardUrl">): RepairScope {
+export function repairScope(facts: Pick<RepairFacts, "hosts" | "service" | "pinboardUrl" | "worktree" | "mainBranch">): RepairScope {
   let urlHost: string[] = [];
   try {
     urlHost = [new URL(facts.pinboardUrl).hostname];
   } catch {
     // A PINBOARD_URL that does not parse adds no host.
   }
-  return { hosts: [...new Set([...facts.hosts, ...urlHost])].filter((h) => SHELL_SAFE.test(h)), service: facts.service };
+  return {
+    hosts: [...new Set([...facts.hosts, ...urlHost])].filter((h) => SHELL_SAFE.test(h)),
+    service: facts.service,
+    worktree: facts.worktree,
+    mainBranch: facts.mainBranch,
+  };
 }
 
 // The runner's inline settings (Bash timeouts, telemetry opt-out) plus the
-// deny hook, which gets its scope through its own command line's env.
+// deny hook, which gets its scope through its own command line's env. A hook
+// that fails to run at all would let the call through (Claude Code only
+// blocks on exit 2), so any failure of the gate itself exits 2.
 export function repairSettings(scope: RepairScope): string {
   const isTs = import.meta.url.endsWith(".ts");
   const gatePath = fileURLToPath(new URL(`./permission-gate${isTs ? ".ts" : ".js"}`, import.meta.url));
   const command = isTs ? `npx tsx ${gatePath}` : `${process.execPath} ${gatePath}`;
   const service = SHELL_SAFE.test(scope.service) ? scope.service : "pinboard";
-  const hookEnv = `PINBOARD_REPAIR_GATE_RUN=1 PINBOARD_REPAIR_HOSTS=${scope.hosts.join(",")} PINBOARD_REPAIR_SERVICE=${service}`;
+  const quote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+  const hookEnv = [
+    "PINBOARD_REPAIR_GATE_RUN=1",
+    `PINBOARD_REPAIR_HOSTS=${scope.hosts.join(",")}`,
+    `PINBOARD_REPAIR_SERVICE=${service}`,
+    ...(scope.worktree ? [`PINBOARD_REPAIR_WORKTREE=${quote(scope.worktree)}`] : []),
+    ...(scope.mainBranch && SHELL_SAFE.test(scope.mainBranch) ? [`PINBOARD_REPAIR_MAIN=${scope.mainBranch}`] : []),
+  ].join(" ");
   return JSON.stringify({
     ...JSON.parse(runnerSettings()),
     hooks: {
-      PreToolUse: [{ matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{ type: "command", command: `${hookEnv} ${command}` }] }],
+      PreToolUse: [{ matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{ type: "command", command: `${hookEnv} ${command} || { echo 'pinboard repair gate failed, refusing' >&2; exit 2; }` }] }],
     },
   });
 }
@@ -340,8 +354,10 @@ export function bashCommands(line: Record<string, unknown>): string[] {
     .filter((c): c is string => typeof c === "string");
 }
 
+// Synchronous in the dispatch process, so bounded: a fetch stuck on the
+// network must not freeze the dispatcher and the watchdog with it.
 function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim();
+  return execFileSync("git", args, { cwd, stdio: "pipe", timeout: 120_000 }).toString().trim();
 }
 
 function lines(text: string): string[] {
@@ -479,6 +495,9 @@ export async function runRepair(ctx: RepairContext, deps: RepairDeps): Promise<R
     agentEnv(spawnEnv.env, {
       WORK_ACTOR_TYPE: "agent",
       WORK_ACTOR_NAME: "pinboard-repair",
+      // foreman's container has the host's docker socket; the run's docker
+      // commands belong on pinboard's host, over ssh, never on this one.
+      DOCKER_HOST: "unix:///nonexistent/docker.sock",
       BASH_DEFAULT_TIMEOUT_MS: "600000",
       BASH_MAX_TIMEOUT_MS: "1800000",
     }, env),
@@ -513,7 +532,9 @@ export function interruptedRun(record: Pick<RecoveryRecord, "startedAt" | "recov
     endedAt: record.recoveredAt,
     durationMs: 0,
     costUsd: null,
-    summary: "foreman restarted while the repair run was going, so its result was lost.",
+    summary:
+      "foreman restarted while the repair run was going, so its result was lost. It may have pushed commits to main or " +
+      "redeployed before that: check main's log and any pinboard-repair-* worktree left in the task root.",
     actions: [],
     commands: [],
     commitsPushed: [],

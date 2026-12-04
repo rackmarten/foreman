@@ -332,7 +332,9 @@ export class PinboardWatchdog {
     if (!report || s.pending.length === 0) return;
     const keep: RecoveryRecord[] = [];
     for (const record of s.pending) {
-      if (record.repair !== "started") continue;
+      // No `run` key at all: a record from before repair runs existed, with
+      // nothing to file.
+      if (record.repair !== "started" || !("run" in record)) continue;
       if (!record.run && this.activeRepair === record.startedAt) {
         keep.push(record);
         continue;

@@ -1154,9 +1154,16 @@ pinboard can't hold one:
   `--disallowedTools`, and a PreToolUse hook (`permission-gate.ts`'s repair
   mode) denies any Bash command matching the never list anywhere in its
   text (so also inside `ssh host "..."`), any `ssh` or `scheme://` URL whose
-  host is not one of pinboard's deploy hosts or its `PINBOARD_URL` host, and
-  `deploy-service.sh` for anything but pinboard. A denial is final; the run
-  has no one to ask.
+  host is not one of pinboard's deploy hosts or its `PINBOARD_URL` host,
+  `deploy-service.sh` for anything but pinboard, any push other than
+  `git push origin HEAD:<main>` from the run's worktree, `git -C`, file
+  writes from Bash (`cp`, `mv`, `tee`, `sed -i`, `>` outside `/tmp`), and
+  the usual ways to hide a command (nested shells, `eval`, piping into a
+  shell, `base64 -d`, inline interpreter code). The run's `DOCKER_HOST`
+  points nowhere, so docker only works on pinboard's host over ssh, never on
+  foreman's own socket. A gate that fails to run blocks the call (exit 2).
+  This guards against a confused run, not a determined one; text matching
+  can be outrun. A denial is final; the run has no one to ask.
 - **Limits:** one run per outage, none while the previous one is still
   going, at most 2 in a rolling 24h (`PINBOARD_WATCHDOG_MAX_RUNS_PER_DAY`),
   each capped at $5 (`--max-budget-usd`) and 30 minutes (then SIGTERM,

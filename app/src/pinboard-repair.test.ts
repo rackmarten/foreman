@@ -90,6 +90,9 @@ describe("the repair run's permissions", () => {
     const hook = settings.hooks.PreToolUse[0];
     assert.equal(hook.matcher, "Bash|Write|Edit|NotebookEdit");
     assert.match(hook.hooks[0].command, /^PINBOARD_REPAIR_GATE_RUN=1 PINBOARD_REPAIR_HOSTS=pinboard PINBOARD_REPAIR_SERVICE=pinboard /);
+    assert.match(hook.hooks[0].command, /PINBOARD_REPAIR_WORKTREE='\/tasks\/pinboard-repair-20261013T121000Z' PINBOARD_REPAIR_MAIN=main /);
+    // a gate that fails to run blocks the call instead of letting it through
+    assert.match(hook.hooks[0].command, /\|\| \{ .* exit 2; \}$/);
     assert.equal(settings.env.CLAUDE_CODE_ENABLE_TELEMETRY, "0");
   });
 
@@ -122,11 +125,25 @@ describe("the repair run's permissions", () => {
       "bash -c 'git push --force'",
       "eval \"$CMD\"",
       "DOCKER_HOST=ssh://other docker ps",
+      "curl --unix-socket /var/run/docker.sock http://localhost/containers/json",
+      "cd /ws/org/other && git push origin HEAD:main",
+      "git -C /ws/org/other push origin HEAD:main",
+      "git push origin HEAD:feature",
+      "echo ZG9ja2VyIHZvbHVtZQ== | base64 -d | ssh root@pinboard bash",
+      "ssh pinboard bash -s < script.sh",
+      "ssh root@pinboard python3 -c 'import shutil'",
+      "ssh pinboard 'truncate -s 0 /app/db.log'",
+      "sed -i s/a/b/ /app/dist/permission-gate.js",
+      "echo x > app/src/index.ts",
+      "ssh pinboard 'cd /app && docker compose up -d -V'",
+      "cp /tmp/x .",
     ]) {
       assert.equal(evaluateRepair("Bash", { command }, scope).deny, true, command);
     }
     assert.equal(evaluateRepair("Write", { file_path: "x", content: "" }, scope).deny, true);
     assert.equal(evaluateRepair("Edit", { file_path: "x" }, scope).deny, true);
+    // a push from anywhere but the worktree
+    assert.equal(evaluateRepair("Bash", { command: "git push origin HEAD:main" }, scope, "/ws/org/other").deny, true);
   });
 
   it("allows the allowed actions", () => {
@@ -141,8 +158,14 @@ describe("the repair run's permissions", () => {
       "/ws/org/homelab/scripts/deploy-service.sh pinboard",
       "curl -s -o /dev/null -w '%{http_code}' http://pinboard:8095/health",
       "cat AGENTS.md",
+      "/ws/org/homelab/scripts/deploy-service.sh 'pinboard' 2>&1 | tail -50",
+      "/ws/org/homelab/scripts/deploy-service.sh pinboard > /tmp/deploy.log 2>&1",
+      "ssh root@pinboard 'docker compose logs 2>&1 | grep -i shutdown'",
+      "ssh pinboard 'docker compose logs app' | awk '{print $1}' | grep -E 'error|fatal'",
+      "ssh pinboard 'cat /app/docker-compose.yml' | grep pgdata",
+      "ssh pinboard 'df -h' 2>/dev/null",
     ]) {
-      assert.deepEqual(evaluateRepair("Bash", { command }, scope), { deny: false }, command);
+      assert.deepEqual(evaluateRepair("Bash", { command }, scope, scope.worktree), { deny: false }, command);
     }
     assert.equal(evaluateRepair("Read", { file_path: "AGENTS.md" }, scope).deny, false);
   });
@@ -343,6 +366,7 @@ describe("repair run from the watchdog", () => {
     assert.match(sessions[0].cwd, /tasks\/pinboard-repair-20261013T121000$/);
     assert.equal(sessions[0].env.CLAUDE_CODE_OAUTH_TOKEN, "tok");
     assert.equal(sessions[0].env.CLAUDE_OAUTH_TOKEN_TEST, undefined);
+    assert.equal(sessions[0].env.DOCKER_HOST, "unix:///nonexistent/docker.sock");
     const prompt = sessions[0].args[sessions[0].args.indexOf("-p") + 1];
     assert.match(prompt, /Edit: the change that broke it/);
     assert.match(prompt, /Last health-check output: \/health answered 502/);
