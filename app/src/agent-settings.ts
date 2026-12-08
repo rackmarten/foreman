@@ -8,7 +8,10 @@
 //
 // History: 2026-09-09 settled on Sonnet at the CLI's default effort after
 // --effort high burned ~67% of a 5h session window on a past task's failed
-// attempts with nothing to show for it.
+// attempts with nothing to show for it. 2026-12-08: small tasks (effort <= 3,
+// no architecture/security/design/opus label) go back to Sonnet through the
+// license's Sonnet agent (routing.ts's routeTask), escalating to this default
+// on a retry or a task back from rework; `work usage models` compares the two.
 export const DEFAULT_MODEL = process.env.CLAUDE_MODEL ?? "claude-opus-5-5";
 
 // The efforts pinboard stores for a task or project. Anything else (a typo in

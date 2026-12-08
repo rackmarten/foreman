@@ -28,6 +28,7 @@ import {
   removeLabelFromTask,
   updateTask,
   getGovernorStatus,
+  getModelUsage,
   getNow,
   getPlanNext,
   listLicenses,
@@ -47,6 +48,7 @@ import {
   type Handoff,
   type HandoffInput,
   type JournalEvent,
+  type ModelUsageRow,
   type Project,
   type Task,
   type TaskRelation,
@@ -206,6 +208,10 @@ function usage(): void {
       "  work usage status",
       "    I6: print the governor's %-of-allowance history. Kept as a historical",
       "    readout only - #139 moved gating to a $ budget, see `work plan status`.",
+      "  work usage models [--since=<ISO date|Nd>]",
+      "    agent runs per model since the date (default the past 28 days): runs,",
+      "    total and mean cost per run, and the share of its tasks sent back to",
+      "    rework (a reviewer's reject included). Compares Sonnet and Opus.",
       "  work plan status",
       "    #140: print what pinboard's plan says right now - budget left, the open",
       "    5h session window, and which task(s) may start (or why none may).",
@@ -904,6 +910,28 @@ async function usageStatus(): Promise<void> {
   );
 }
 
+// One line per model, busiest first; the weekly look at whether the Sonnet
+// route (routing.ts) costs quality.
+export function formatModelUsage(result: { since: string; models: ModelUsageRow[] }): string[] {
+  const lines = [`Agent runs per model since ${result.since.slice(0, 10)}:`];
+  if (result.models.length === 0) return [...lines, "  none"];
+  const width = Math.max(...result.models.map((m) => m.model.length));
+  for (const m of result.models) {
+    const share = m.sendBackShare === null ? "-" : `${Math.round(m.sendBackShare * 100)}%`;
+    lines.push(
+      `  ${m.model.padEnd(width)}  ${m.runs} run(s)  $${m.totalCostUsd.toFixed(2)} total  $${m.meanCostUsd.toFixed(2)}/run  ` +
+        `sent back ${m.sentBackTasks}/${m.tasks} task(s) (${share})`,
+    );
+  }
+  return lines;
+}
+
+async function usageModels(args: string[]): Promise<void> {
+  const flags = parseFlags(args);
+  const since = parseSince(flags.since ?? "28d");
+  for (const line of formatModelUsage(await getModelUsage(since.toISOString()))) console.log(line);
+}
+
 // foreman has no UI of its own, so this is how the plan is read
 // from the box that acts on it - the same `GET /plan/next` the dispatcher
 // consults, printed rather than acted on.
@@ -1158,6 +1186,7 @@ async function main(): Promise<void> {
   if (group === "plan" && action === "sync") return planSync(rest);
   if (group === "usage" && action === "observe") return usageObserve(rest);
   if (group === "usage" && action === "status") return usageStatus();
+  if (group === "usage" && action === "models") return usageModels(rest);
   if (group === "pipeline" && action === "poll") return pipelinePoll();
   if (group === "pipeline" && action === "watch") return pipelineWatch(rest);
   if (group === "releases" && action === "probe") {

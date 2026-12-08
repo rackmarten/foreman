@@ -28,6 +28,7 @@ import {
   reportSessionLimit,
   requeueWithAttemptCount,
   getPlanNext,
+  getEvents,
   getTask,
   getTaskChatThread,
   getChatMessages,
@@ -61,7 +62,7 @@ import {
   type TaskRelation,
 } from "./pinboard.js";
 import { DEFAULT_ALLOWED_TOOLS, DEFAULT_DISALLOWED_TOOLS, DEFAULT_MODEL, modelArgs, resolveTaskEffort, type ReasoningEffort } from "./agent-settings.js";
-import { resolveAgentForTask, type ResolvedAgent } from "./routing.js";
+import { escalationReason, resolveAgentForTask, resolveSonnetMaxEffort, routeTask, sonnetEligible, type ResolvedAgent, type TaskRoute } from "./routing.js";
 import { buildEightBallPrompt, createEightBallClient } from "./eightball.js";
 import { DISK_CHECK, EIGHT_BALL_CHECK, eightBallProject, health, seatCheck } from "./health.js";
 import { agentEnv, claudeBin, resolveSpawnEnv, TELEMETRY_OPT_OUT, type SpawnEnv } from "./spawn-env.js";
@@ -1140,9 +1141,52 @@ export async function resolveTaskBranch(
 }
 
 // The start comment records the model and effort, so runs at different
-// efforts can be told apart later.
-export function attemptStartComment(attempt: number, attempts: number, model: string, effort: string): string {
-  return `Attempt ${attempt}/${attempts} starting (model ${model}, effort ${effort}).`;
+// efforts can be told apart later, and why routing picked that model when it
+// was not the usual runner's (see routing.ts's routeTask).
+export function attemptStartComment(attempt: number, attempts: number, model: string, effort: string, routing: string | null = null): string {
+  return `Attempt ${attempt}/${attempts} starting (model ${model}, effort ${effort}).${routing ? ` Routing: ${routing}.` : ""}`;
+}
+
+// A failed Sonnet-routed attempt retries on the usual runner (escalateTo),
+// once; any other run carries on unchanged.
+export interface RunAgentState {
+  actor: Actor;
+  model: string;
+  escalateTo: ResolvedAgent | null;
+  routing: string | null;
+}
+
+export function escalateAfterFailure(state: RunAgentState, attempt: number): RunAgentState {
+  const to = state.escalateTo;
+  if (to === null) return state;
+  return {
+    actor: { actorType: "agent", actorName: to.name },
+    model: to.model ?? DEFAULT_MODEL,
+    escalateTo: null,
+    routing: `attempt ${attempt} on ${state.actor.actorName} failed, escalated to ${to.name}`,
+  };
+}
+
+// Read once, like DEFAULT_EFFORT: the Sonnet route's effort ceiling.
+const SONNET_MAX_EFFORT = resolveSonnetMaxEffort();
+
+// Why this run starts escalated off the Sonnet route (see routing.ts), or
+// null. The journal is only read for a task the route could take, and an
+// unreadable one escalates: when in doubt the run gets the stronger model.
+export async function runEscalation(
+  task: TaskDetail,
+  sonnetMaxEffort: number,
+  readEvents: (taskId: number, type: string) => Promise<{ eventType: string; payload: unknown }[]> = getEvents,
+): Promise<string | null> {
+  if (!sonnetEligible(task, sonnetMaxEffort)) return null;
+  if (task.attemptCount > 0 || task.repairReason !== null) return escalationReason(task, []);
+  try {
+    const events = await Promise.all(["status", "pipeline", "reject"].map((type) => readEvents(task.id, type)));
+    return escalationReason(task, events.flat());
+  } catch (err) {
+    console.error(`Task ${task.id}: could not read its history to route it, running it on the usual runner: ${String(err)}`);
+    return "its history could not be read";
+  }
 }
 
 // The inline `--settings` for an agent run: the same Bash timeouts as its spawn
@@ -2098,7 +2142,7 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
     opts.agentExplicit ? Promise.resolve([]) : listRoutingRules(),
     listLicenses(),
   ]);
-  const resolvedAgent: ResolvedAgent | null = opts.agentExplicit
+  const route: TaskRoute | null = opts.agentExplicit
     ? (() => {
         const explicit = agents.find((a) => a.name === opts.agentName && a.enabled);
         // The explicit `--agent=` path bypasses resolveAgentForTask's own
@@ -2106,15 +2150,20 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
         // hand is a deliberate override), so runner.ts's own post-hoc check
         // just below remains the only thing enforcing it here - same as
         // before a past task, kept as defense in depth.
-        return {
+        const agent: ResolvedAgent = {
           name: opts.agentName,
           model: explicit?.model ?? null,
           autonomyLevel: explicit?.autonomyLevel ?? null,
           executor: explicit?.executor ?? "cli",
           licenseId: explicit?.licenseId ?? null,
         };
+        return { agent, escalateTo: null, reason: null };
       })()
-    : resolveAgentForTask(task, rules, agents, opts.agentName, opts.preferLicenseId);
+    : routeTask(task, rules, agents, opts.agentName, opts.preferLicenseId, {
+        sonnetMaxEffort: SONNET_MAX_EFFORT,
+        escalation: await runEscalation(task, SONNET_MAX_EFFORT),
+      });
+  const resolvedAgent = route?.agent ?? null;
 
   if (resolvedAgent === null) {
     throw new Error(
@@ -2128,7 +2177,11 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
     );
   }
 
-  const actor: Actor = { actorType: "agent", actorName: resolvedAgent.name };
+  // actor and model change once if a Sonnet-routed attempt fails: the retry
+  // runs on route.escalateTo, the same license's usual runner.
+  let actor: Actor = { actorType: "agent", actorName: resolvedAgent.name };
+  let escalateTo = route?.escalateTo ?? null;
+  let routing = route?.reason ?? null;
   const license = resolvedAgent.licenseId !== null ? licenses.find((l) => l.id === resolvedAgent.licenseId) : undefined;
   const spawnAuth = resolveSpawnEnv(license);
 
@@ -2154,7 +2207,7 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
   const spawnEnv = spawnAuth.env;
 
   ensureGhAuthenticated();
-  const model = resolvedAgent.model ?? DEFAULT_MODEL;
+  let model = resolvedAgent.model ?? DEFAULT_MODEL;
   const effort = resolveTaskEffort(task);
 
   // Ask pinboard whether this specific task may start, rather than deciding
@@ -2212,8 +2265,8 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
 
     attempt += 1;
     await setAttemptCount(taskId, attempt);
-    await addComment(taskId, actor, attemptStartComment(attempt, opts.attempts, model, effort));
-    console.log(`Task ${taskId}: attempt ${attempt} with model ${model}, effort ${effort}.`);
+    await addComment(taskId, actor, attemptStartComment(attempt, opts.attempts, model, effort, routing));
+    console.log(`Task ${taskId}: attempt ${attempt} with model ${model}, effort ${effort}${routing ? ` (${routing})` : ""}.`);
 
     const renewTimer = setInterval(() => {
       renewLease(taskId, opts.leaseSeconds).catch((err) => console.error(`lease renewal failed: ${String(err)}`));
@@ -2404,6 +2457,7 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
         return;
       }
 
+      ({ actor, model, escalateTo, routing } = escalateAfterFailure({ actor, model, escalateTo, routing }, attempt));
       continue;
     }
 
@@ -2413,6 +2467,7 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
       const handoff = await submitHandoff(taskId, {
         ...actor,
         agentName: actor.actorName,
+        model,
         ...handoffInputFields(outcome.handoff),
         costUsd: String(outcome.totalCostUsd),
         durationMs: outcome.durationMs,
