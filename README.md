@@ -74,7 +74,7 @@ optional. The variables, by who reads them:
 | `WORK_HOMELAB_ROOT` | No (default: the `/app/workspace/<org>` that holds a `homelab` checkout) | Where the homelab repo above is looked up |
 | `PUBLIC_GITHUB_ORGS` | No (default `rackmarten`; empty for none) | Leak check and PR text ("Public repositories") |
 | `HOMELAB_USER` | No (default `marek`) | SSH user for deploys and releases |
-| `CLAUDE_MODEL`, `EIGHT_BALL_URL`, `EIGHT_BALL_API_KEY`, `EIGHT_BALL_PROJECT`, `FOREMAN_MIN_FREE_GB`, `FOREMAN_CI_TIMEOUT_MINUTES` | No | Model choice, LLM gateway executor (and the pinboard project its outage alert is filed under), disk-space guard, how long the pipeline waits for a PR's CI (default 30 minutes) |
+| `CLAUDE_MODEL`, `SONNET_MAX_EFFORT`, `EIGHT_BALL_URL`, `EIGHT_BALL_API_KEY`, `EIGHT_BALL_PROJECT`, `FOREMAN_MIN_FREE_GB`, `FOREMAN_CI_TIMEOUT_MINUTES` | No | Model choice, the Sonnet route's effort ceiling (default 3, see "Agent routing"), LLM gateway executor (and the pinboard project its outage alert is filed under), disk-space guard, how long the pipeline waits for a PR's CI (default 30 minutes) |
 | `FOREMAN_HOST_SSH`, `HOUSEKEEPING_SCHEDULE`, `CLAUDE_RULES_SCHEDULE` | No | `deploy.sh` when foreman deploys itself, cron schedules |
 | `NTFY_URL`, `NTFY_TOKEN_PINBOARD` | No (without both, the pinboard watchdog only logs) | Pinboard watchdog alerts; `PINBOARD_WATCHDOG_NTFY_TOKEN_VAR` names a different token variable |
 | `PINBOARD_WATCHDOG`, `PINBOARD_WATCHDOG_INTERVAL_SECONDS`, `PINBOARD_WATCHDOG_OUTAGE_MINUTES`, `PINBOARD_WATCHDOG_MAX_RUNS_PER_DAY`, `PINBOARD_WATCHDOG_NTFY_TOPIC`, `PINBOARD_WATCHDOG_STATE_FILE` | No (`off` disables it; defaults 30, 10, 2, `pinboard`, `~/.foreman/pinboard-watchdog.json`) | Pinboard watchdog ("Pinboard watchdog" below) |
@@ -300,7 +300,24 @@ Around that, the LXC is still the operator's bare-metal base of operations:
   highest-`priority` match, ties broken by the matched agent's own
   `routingWeight`, and falls back to `foreman-runner` when nothing matches
   - zero rules configured is a no-op. `work task run <id> --agent=<name>`
-  still pins a specific agent directly, skipping routing entirely. Which
+  still pins a specific agent directly, skipping routing entirely.
+  **Sonnet route** (`routeTask`): when no rule matches, a task with
+  `estimatedEffort` at or below `SONNET_MAX_EFFORT` (default 3, `0` turns
+  the route off) and none of the labels `architecture`, `security`,
+  `design` or `opus` runs on its license's Sonnet agent (an enabled
+  `executor: "cli"` agent whose `model` contains `sonnet`), when that
+  license has one. Everything else, a task with no estimate included, runs
+  on the license's usual runner (Opus). A run escalates to the usual runner
+  when it retries a failed attempt (a failed Sonnet attempt's retry in the
+  same run included), when the pipeline handed the task back
+  (`repairReason`), or when the task's journal shows a move into `rework`
+  or a reviewer's reject. The attempt-start comment says why, every handoff
+  records its `model`, and `work usage models [--since=<date|Nd>]` prints
+  runs, total and mean cost per run and the share of tasks sent back to
+  rework, per model (pinboard's `GET /usage/models`), for the weekly
+  Sonnet/Opus comparison. A license's fallback runner is its
+  non-Sonnet agent when it has both, so the Sonnet agent is only reached
+  through this route or a rule. Which
   executor actually runs the task depends on the resolved agent's own
   `executor` field: `"cli"` is the `claude -p` pipeline below; `"8ball"`
   (I12b, `app/src/eightball.ts`) is a separate, much simpler path for
@@ -460,7 +477,8 @@ Around that, the LXC is still the operator's bare-metal base of operations:
 
   **Model and effort.** Every task run passes `--model` and
   `--effort` explicitly, so nothing is inherited from the run user's
-  `~/.claude/settings.json`. Model: the pinboard agent row's `model`, else
+  `~/.claude/settings.json`. Model: the routed agent row's `model` (see the
+  Sonnet route under "Agent routing"), else
   `CLAUDE_MODEL`, else `claude-opus-5-5`. Effort: the task's
   `effectiveReasoningEffort` from pinboard (its own `reasoningEffort`, else
   its project's `defaultReasoningEffort`), else `CLAUDE_EFFORT`, else

@@ -56,11 +56,13 @@ import {
   handoffInputFields,
   validateRunOptions,
   attemptStartComment,
+  escalateAfterFailure,
+  runEscalation,
   runnerSettings,
   type TimeoutTrackerState,
 } from "./runner.js";
 import { ensureTaskClone, repoWorkdir, taskBranch, TASK_ROOT } from "./workdir.js";
-import type { Project, Task } from "./pinboard.js";
+import type { Project, Task, TaskDetail } from "./pinboard.js";
 
 function task(priority = 0): Task {
   return { priority } as Task;
@@ -1499,6 +1501,58 @@ test("stackPromptLines tells a stacked session which PR it builds on, and is emp
 
 test("attemptStartComment records the model and effort the run uses", () => {
   assert.equal(attemptStartComment(1, 3, "claude-opus-5-5", "high"), "Attempt 1/3 starting (model claude-opus-5-5, effort high).");
+});
+
+test("attemptStartComment says why routing picked the model when it did", () => {
+  assert.equal(
+    attemptStartComment(1, 3, "claude-sonnet-5-5", "high", "effort 2 <= 3, routed to foreman-runner-sonnet"),
+    "Attempt 1/3 starting (model claude-sonnet-5-5, effort high). Routing: effort 2 <= 3, routed to foreman-runner-sonnet.",
+  );
+});
+
+test("escalateAfterFailure moves a failed Sonnet-routed run to the usual runner, once", () => {
+  const opus = { name: "foreman-runner", model: "claude-opus-5-5", autonomyLevel: 3, executor: "cli", licenseId: 1 };
+  const start = {
+    actor: { actorType: "agent" as const, actorName: "foreman-runner-sonnet" },
+    model: "claude-sonnet-5-5",
+    escalateTo: opus,
+    routing: "effort 2 <= 3, routed to foreman-runner-sonnet",
+  };
+  const next = escalateAfterFailure(start, 1);
+  assert.deepEqual(next, {
+    actor: { actorType: "agent", actorName: "foreman-runner" },
+    model: "claude-opus-5-5",
+    escalateTo: null,
+    routing: "attempt 1 on foreman-runner-sonnet failed, escalated to foreman-runner",
+  });
+  assert.equal(escalateAfterFailure(next, 2), next);
+});
+
+test("runEscalation reads the journal only for a task the Sonnet route could take", async () => {
+  const reads: string[] = [];
+  const events = (list: { eventType: string; payload: unknown }[]) => async (_id: number, type: string) => {
+    reads.push(type);
+    return list.filter((e) => e.eventType === type);
+  };
+  const base = { id: 9, taskType: "implementation", labels: [], autonomyLevel: 3, estimatedEffort: 2, attemptCount: 0, repairReason: null } as unknown as TaskDetail;
+
+  assert.equal(await runEscalation({ ...base, estimatedEffort: 5 }, 3, events([])), null);
+  assert.equal(await runEscalation({ ...base, labels: [{ id: 1, name: "opus", color: null }] }, 3, events([])), null);
+  assert.deepEqual(reads, []);
+
+  assert.match((await runEscalation({ ...base, attemptCount: 1 }, 3, events([]))) ?? "", /retries a failed one/);
+  assert.match((await runEscalation({ ...base, repairReason: "ci_failed" }, 3, events([]))) ?? "", /handed it back/);
+  assert.deepEqual(reads, []);
+
+  assert.equal(await runEscalation(base, 3, events([{ eventType: "status", payload: { to: "review" } }])), null);
+  assert.deepEqual(reads.sort(), ["pipeline", "reject", "status"]);
+  assert.match((await runEscalation(base, 3, events([{ eventType: "reject", payload: null }]))) ?? "", /back from rework/);
+  assert.match(
+    (await runEscalation(base, 3, async () => {
+      throw new Error("pinboard down");
+    })) ?? "",
+    /could not be read/,
+  );
 });
 
 function gitLfsAvailable(): boolean {

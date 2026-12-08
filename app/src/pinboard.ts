@@ -500,8 +500,8 @@ export function listRoutingRules(): Promise<RoutingRule[]> {
   return get("/routing-rules");
 }
 
-export function getEvents(taskId: number): Promise<TaskEvent[]> {
-  return get(`/tasks/${taskId}/events`);
+export function getEvents(taskId: number, type?: string): Promise<TaskEvent[]> {
+  return get(`/tasks/${taskId}/events${type ? `?type=${encodeURIComponent(type)}` : ""}`);
 }
 
 // A row of pinboard's journal (GET /events), which joins the task's title
@@ -789,6 +789,8 @@ export interface HandoffInput extends Actor {
   summary?: string;
   // one short, testable line per thing a human has to check by hand.
   checklist?: string[];
+  // the `--model` the run used; an older pinboard ignores it.
+  model?: string;
   estimatedNextEffort?: number;
   costUsd?: string;
   durationMs?: number;
@@ -798,6 +800,21 @@ export interface HandoffInput extends Actor {
 
 export function submitHandoff(taskId: number, input: HandoffInput): Promise<Handoff> {
   return post(`/tasks/${taskId}/handoff`, input);
+}
+
+// pinboard's GET /usage/models: agent runs, cost and send-backs per model.
+export interface ModelUsageRow {
+  model: string;
+  runs: number;
+  totalCostUsd: number;
+  meanCostUsd: number;
+  tasks: number;
+  sentBackTasks: number;
+  sendBackShare: number | null;
+}
+
+export function getModelUsage(since?: string): Promise<{ since: string; models: ModelUsageRow[] }> {
+  return get(`/usage/models${since ? `?since=${encodeURIComponent(since)}` : ""}`);
 }
 
 // PLAN.md's I6 governor - see pinboard's governor.ts for the full model.

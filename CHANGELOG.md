@@ -49,6 +49,15 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
   old mirror and warns.
 
 ### Added
+- Small tasks run on Sonnet: with no routing rule matching, a task with
+  `estimatedEffort` at or below `SONNET_MAX_EFFORT` (default 3) and none of
+  the labels `architecture`, `security`, `design` or `opus` runs on its
+  license's Sonnet agent when one is enabled. A retry after a failed
+  attempt, a pipeline handback and a task back from rework run on the
+  usual (Opus) runner instead. The attempt-start comment says why.
+- Handoffs record the model the run used, and `work usage models
+  [--since=]` prints runs, cost and the share of tasks sent back to rework
+  per model (needs a pinboard with `GET /usage/models`).
 - When pinboard has been down for 10 minutes, the watchdog starts one
   bounded Claude Code repair run: a worktree of pinboard's workspace clone,
   the first enabled license from the last license list the dispatcher saw,

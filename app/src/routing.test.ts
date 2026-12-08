@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveAgentForTask } from "./routing.js";
+import { escalationReason, isSonnetModel, resolveAgentForTask, resolveSonnetMaxEffort, routeTask, sonnetEligible } from "./routing.js";
 import type { Agent, RoutingRule } from "./pinboard.js";
 
 function agent(overrides: Partial<Agent> & { id: number; name: string }): Agent {
@@ -221,4 +221,128 @@ test("the autonomy floor still applies to a license-scoped fallback", () => {
   const theirs = agent({ id: 2, name: "peter-runner", licenseId: 2, autonomyLevel: 2 });
   const task = { taskType: "implementation", labels: [], autonomyLevel: 4 };
   assert.equal(resolveAgentForTask(task, [], [theirs], "foreman-runner", 2), null);
+});
+
+// --- the Sonnet route ---------------------------------------------------------
+
+const opusRunner = agent({ id: 1, name: "foreman-runner" });
+const sonnetRunner = agent({ id: 7, name: "foreman-runner-sonnet", model: "claude-sonnet-5-5" });
+const small = (overrides: { labels?: string[]; estimatedEffort?: number | null; taskType?: string } = {}) => ({
+  taskType: overrides.taskType ?? "implementation",
+  labels: (overrides.labels ?? []).map((name) => ({ name })),
+  autonomyLevel: null,
+  estimatedEffort: overrides.estimatedEffort === undefined ? 2 : overrides.estimatedEffort,
+});
+const route = (task: ReturnType<typeof small>, opts: { rules?: RoutingRule[]; agents?: Agent[]; escalation?: string | null; max?: number; license?: number } = {}) =>
+  routeTask(task, opts.rules ?? [], opts.agents ?? [opusRunner, sonnetRunner], "foreman-runner", opts.license, {
+    sonnetMaxEffort: opts.max ?? 3,
+    escalation: opts.escalation ?? null,
+  });
+
+test("routeTask sends an effort 1-3 task to the license's Sonnet runner, with the usual runner to escalate to", () => {
+  for (const estimatedEffort of [1, 2, 3]) {
+    const r = route(small({ estimatedEffort }));
+    assert.equal(r?.agent.name, "foreman-runner-sonnet");
+    assert.equal(r?.escalateTo?.name, "foreman-runner");
+    assert.match(r?.reason ?? "", /routed to foreman-runner-sonnet/);
+  }
+});
+
+test("routeTask keeps a bigger or unestimated task on the usual runner", () => {
+  for (const estimatedEffort of [4, 8, null]) {
+    const r = route(small({ estimatedEffort }));
+    assert.deepEqual(r, { agent: { name: "foreman-runner", model: null, autonomyLevel: 3, executor: "cli", licenseId: 1 }, escalateTo: null, reason: null });
+  }
+});
+
+test("routeTask honours the configured ceiling, 0 switching the route off", () => {
+  assert.equal(route(small({ estimatedEffort: 5 }), { max: 5 })?.agent.name, "foreman-runner-sonnet");
+  assert.equal(route(small({ estimatedEffort: 1 }), { max: 0 })?.agent.name, "foreman-runner");
+});
+
+test("routeTask keeps architecture, security, design and opus labelled tasks on the usual runner", () => {
+  for (const label of ["architecture", "security", "design", "opus"]) {
+    assert.equal(route(small({ labels: [label] }))?.agent.name, "foreman-runner", label);
+  }
+  assert.equal(route(small({ labels: ["docs"] }))?.agent.name, "foreman-runner-sonnet");
+});
+
+test("routeTask lets a matching routing rule win over the Sonnet route", () => {
+  const research = agent({ id: 3, name: "research-bot" });
+  const rules = [rule({ id: 1, agentId: 3, taskType: "research" })];
+  const r = route(small({ taskType: "research" }), { rules, agents: [opusRunner, sonnetRunner, research] });
+  assert.equal(r?.agent.name, "research-bot");
+  assert.equal(r?.escalateTo, null);
+  // a rule naming the usual runner itself pins it too, and only for the tasks it matches
+  const pinRule = [rule({ id: 2, agentId: 1, labelName: "pinned" })];
+  assert.equal(route(small({ labels: ["pinned"] }), { rules: pinRule })?.agent.name, "foreman-runner");
+  assert.equal(route(small(), { rules: pinRule })?.agent.name, "foreman-runner-sonnet");
+});
+
+test("routeTask starts an escalated run on the usual runner and says why", () => {
+  const r = route(small(), { escalation: "it came back from rework" });
+  assert.equal(r?.agent.name, "foreman-runner");
+  assert.equal(r?.escalateTo, null);
+  assert.match(r?.reason ?? "", /came back from rework, so it runs on foreman-runner instead of foreman-runner-sonnet/);
+});
+
+test("routeTask only uses an enabled Sonnet cli agent on the same license that clears the floor", () => {
+  const other = agent({ id: 8, name: "peter-sonnet", model: "claude-sonnet-5-5", licenseId: 2 });
+  assert.equal(route(small(), { agents: [opusRunner, other] })?.agent.name, "foreman-runner");
+  assert.equal(route(small(), { agents: [opusRunner, { ...sonnetRunner, enabled: false }] })?.agent.name, "foreman-runner");
+  assert.equal(route(small(), { agents: [opusRunner, { ...sonnetRunner, executor: "8ball" }] })?.agent.name, "foreman-runner");
+  const floored = { ...small(), autonomyLevel: 4 };
+  const r = routeTask(floored, [], [{ ...opusRunner, autonomyLevel: 4 }, sonnetRunner], "foreman-runner", undefined, { sonnetMaxEffort: 3, escalation: null });
+  assert.equal(r?.agent.name, "foreman-runner");
+  // the second seat's own pair
+  const peterOpus = agent({ id: 9, name: "peter-runner", licenseId: 2 });
+  assert.equal(route(small(), { agents: [opusRunner, sonnetRunner, peterOpus, other], license: 2 })?.agent.name, "peter-sonnet");
+  assert.equal(route(small(), { agents: [opusRunner, sonnetRunner, peterOpus, other], license: 2 })?.escalateTo?.name, "peter-runner");
+});
+
+test("routeTask leaves a task whose usual agent is not a cli runner alone", () => {
+  const gateway = agent({ id: 1, name: "foreman-runner", executor: "8ball" });
+  assert.equal(route(small(), { agents: [gateway, sonnetRunner] })?.agent.name, "foreman-runner");
+});
+
+test("routeTask returns null when no agent is eligible at all", () => {
+  assert.equal(route(small(), { agents: [] }), null);
+});
+
+test("escalationReason: a retry, a pipeline handback and a past move into rework escalate", () => {
+  const fresh = { attemptCount: 0, repairReason: null };
+  assert.equal(escalationReason(fresh, []), null);
+  assert.equal(escalationReason(fresh, [{ eventType: "status", payload: { from: "queued", to: "in_progress" } }]), null);
+  assert.match(escalationReason({ ...fresh, attemptCount: 1 }, []) ?? "", /attempt 2 retries/);
+  assert.match(escalationReason({ ...fresh, repairReason: "ci_failed" }, []) ?? "", /handed it back \(ci_failed\)/);
+  assert.match(escalationReason(fresh, [{ eventType: "status", payload: { from: "review", to: "rework" } }]) ?? "", /back from rework/);
+  assert.match(escalationReason(fresh, [{ eventType: "pipeline", payload: { from: "awaiting_ci", to: "rework" } }]) ?? "", /back from rework/);
+  assert.match(escalationReason(fresh, [{ eventType: "reject", payload: null }]) ?? "", /back from rework/);
+});
+
+test("resolveSonnetMaxEffort defaults to 3 and ignores a bad value", () => {
+  const warnings: string[] = [];
+  const warn = (m: string) => warnings.push(m);
+  assert.equal(resolveSonnetMaxEffort({}, warn), 3);
+  assert.equal(resolveSonnetMaxEffort({ SONNET_MAX_EFFORT: "5" }, warn), 5);
+  assert.equal(resolveSonnetMaxEffort({ SONNET_MAX_EFFORT: "0" }, warn), 0);
+  assert.equal(resolveSonnetMaxEffort({ SONNET_MAX_EFFORT: "two" }, warn), 3);
+  assert.equal(warnings.length, 1);
+});
+
+test("isSonnetModel and sonnetEligible", () => {
+  assert.equal(isSonnetModel("claude-sonnet-5-5"), true);
+  assert.equal(isSonnetModel("claude-opus-5-5"), false);
+  assert.equal(isSonnetModel(null), false);
+  assert.equal(sonnetEligible(small({ estimatedEffort: 3 }), 3), true);
+  assert.equal(sonnetEligible(small({ estimatedEffort: 3, labels: ["opus"] }), 3), false);
+});
+
+test("a license's fallback prefers its non-Sonnet runner, so the Sonnet one is only the effort route's", () => {
+  const sonnetFirst = agent({ id: 2, name: "peter-sonnet", model: "claude-sonnet-5-5", licenseId: 2, routingWeight: 5 });
+  const opus = agent({ id: 3, name: "peter-runner", licenseId: 2 });
+  const task = { taskType: "implementation", labels: [], autonomyLevel: null };
+  assert.equal(resolveAgentForTask(task, [], [sonnetFirst, opus], "foreman-runner", 2)?.name, "peter-runner");
+  // a seat with only a Sonnet runner still runs its tasks
+  assert.equal(resolveAgentForTask(task, [], [sonnetFirst], "foreman-runner", 2)?.name, "peter-sonnet");
 });
