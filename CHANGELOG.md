@@ -7,6 +7,14 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
 
 ## [Unreleased]
 
+### Added
+- `work budget today [--session=] [--cwd=] [--json] [--hook]` prints
+  pinboard's budget line for a session, and `work budget ack <project
+  slug|id>` acknowledges a project's spent daily share for the day.
+  `--hook` prints the Claude Code `SessionStart`/`UserPromptSubmit` hook
+  JSON, nothing when pinboard is unreachable or slow, and always exits 0
+  within 3s.
+
 ### Changed
 - A plan refusal's `waitUntil` is reported as "waiting until" in `work
   task run`, `work plan status` and the dispatch log, since pinboard now

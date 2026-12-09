@@ -272,6 +272,18 @@ Around that, the LXC is still the operator's bare-metal base of operations:
   `foreman:releases` (`work releases probe|deploy-next`); the releases
   writes and health reports keep the names they already sent
   (`agent:foreman-releases`, `system:foreman`).
+  `work budget today [--session=<id>] [--cwd=<path>] [--json] [--hook]`
+  prints pinboard's `GET /api/budget/today` line, today's budget plus a
+  sentence when the session's project (its `--cwd`, default the current
+  directory, else the project `--session` was attributed to) has spent its
+  daily share. `--hook` prints the JSON a Claude Code `SessionStart` or
+  `UserPromptSubmit` hook takes (`systemMessage` and
+  `hookSpecificOutput.additionalContext`), taking the session id, cwd and
+  event from the hook's stdin unless flags give them. It prints nothing
+  when pinboard is down, slow or too old for the route and always exits 0
+  within 3s, so a hook never holds a session up. `work budget ack <project
+  slug|id>` posts `POST /api/budget/ack`, which hides that sentence for the
+  rest of the local day.
   `work journal reworks [--since=<Nd|ISO date>] [--until=] [--project=]`
   lists every move into rework in the window (default 7 days), newest
   first, with who moved it, the journal reason or the comment posted with
