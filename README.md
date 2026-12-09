@@ -375,9 +375,10 @@ Around that, the LXC is still the operator's bare-metal base of operations:
   which filters on what is in flight and caps at the plan's own
   concurrency figure.
 
-  When the plan reports that the session window's budget is spent but the
-  window has not expired, it hands back a `waitUntil` and the loop sleeps
-  until then instead of re-earning the same refusal every 60s
+  When the plan says waiting will help (the session window's budget is
+  spent but the window has not expired, or pinboard's daily budget or agent
+  pace holds new starts back), it hands back a `waitUntil` and the loop
+  sleeps until then instead of re-earning the same refusal every 60s
   (`computeSleepMs`, floored at the normal interval and capped at 5
   minutes). The cap is short on purpose: the window is pinboard's estimate,
   and the operator can reset it from the Plan screen when it is wrong, which

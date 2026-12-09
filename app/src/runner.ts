@@ -2216,7 +2216,7 @@ export async function runTask(taskId: number, opts: RunOptions = DEFAULT_RUN_OPT
   // same checkout rather than protecting a budget.
   const gate = await getPlanGate(taskId, resolvedAgent.licenseId ?? undefined, opts.override);
   if (!gate.ok) {
-    const wait = gate.waitUntil ? ` (session window resets at ${gate.waitUntil})` : "";
+    const wait = gate.waitUntil ? ` (waiting until ${gate.waitUntil})` : "";
     console.error(`Task ${taskId}: ${gate.reason ?? "refused by the plan"}${wait}`);
     process.exitCode = 1;
     return;
@@ -2678,8 +2678,8 @@ export function dispatchCapacity(
 }
 
 // How long to wait before the next poll. Normally just the configured
-// interval; when the plan handed back a `waitUntil` (the session window's
-// budget is spent but the window hasn't expired), sleep until that instead of
+// interval; when the plan handed back a `waitUntil` (a spent session window
+// that hasn't expired, or today's agent pace or day budget), sleep until that instead of
 // re-earning the same refusal every interval. Never shorter than the normal
 // interval, and capped at MAX_WAIT_SLEEP_MS so an operator's manual session
 // reset in pinboard is picked up within minutes. Pure so the boundaries are testable without a clock.
@@ -2999,11 +2999,11 @@ export async function runDispatchLoop(
       console.error(`dispatch: workdir sweep failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (signal?.aborted) return;
-    // sleep until the session window resets rather than re-polling
+    // sleep until the plan says waiting is over rather than re-polling
     // into the same refusal - see computeSleepMs.
     const sleepMs = computeSleepMs(waitUntil, intervalSeconds);
     if (sleepMs > intervalSeconds * 1000) {
-      console.log(`dispatch: sleeping ${(sleepMs / 60000).toFixed(0)}min until the session window resets`);
+      console.log(`dispatch: sleeping ${(sleepMs / 60000).toFixed(0)}min until the plan's waitUntil`);
     }
     await sleep(sleepMs, signal);
   }
