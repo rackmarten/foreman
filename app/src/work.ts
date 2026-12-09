@@ -961,7 +961,7 @@ async function planStatus(): Promise<void> {
     console.log(`Session window left: $${plan.sessionRemainingUsd.toFixed(2)} (${caps})`);
     if (plan.tasks.length === 0) {
       console.log(`Nothing may start: ${plan.reason ?? "no reason given"}`);
-      if (plan.waitUntil) console.log(`Session window resets at ${plan.waitUntil}`);
+      if (plan.waitUntil) console.log(`Waiting until ${plan.waitUntil}`);
     } else {
       console.log(`May start now (${plan.tasks.length}):`);
       for (const t of plan.tasks) {

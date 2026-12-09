@@ -8,6 +8,10 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
 ## [Unreleased]
 
 ### Changed
+- A plan refusal's `waitUntil` is reported as "waiting until" in `work
+  task run`, `work plan status` and the dispatch log, since pinboard now
+  also hands one back for its daily budget and agent pace, not only for a
+  spent session window.
 - Every call to pinboard sends `x-pinboard-actor`, so pinboard's usage
   tracking can tell callers apart: the agent a `work` command runs for
   (`WORK_ACTOR_TYPE`/`WORK_ACTOR_NAME`), an agent inside a Claude Code
