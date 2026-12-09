@@ -955,6 +955,43 @@ export function getNow(): Promise<NowResponse> {
   return get("/now");
 }
 
+// GET /budget/today: today's budget in one sentence plus the session's project
+// (found by cwd, else by an earlier session-links report) when it has one.
+export interface BudgetToday {
+  line: string;
+  project: {
+    id: number;
+    slug: string;
+    name: string;
+    spentUsd: number;
+    shareUsd: number | null;
+    shareSpent: boolean;
+    acknowledged: boolean;
+  } | null;
+}
+
+// `timeoutMs` bounds the whole call, so a session-start hook never waits on a
+// pinboard that is slow or down.
+export async function getBudgetToday(
+  query: { sessionId?: string; cwd?: string },
+  timeoutMs?: number,
+): Promise<BudgetToday> {
+  const params = new URLSearchParams();
+  if (query.sessionId) params.set("sessionId", query.sessionId);
+  if (query.cwd) params.set("cwd", query.cwd);
+  const qs = params.toString();
+  const url = `${API_URL}/budget/today${qs ? `?${qs}` : ""}`;
+  const resp = await pinboardFetch(url, timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) });
+  if (!resp.ok) throw new Error(`${url} -> ${resp.status} ${resp.statusText}`);
+  return resp.json() as Promise<BudgetToday>;
+}
+
+// POST /budget/ack: the operator saw the project's spent daily share, so
+// GET /budget/today leaves its sentence out for the rest of the local day.
+export function ackBudget(projectId: number): Promise<{ projectId: number; day: string }> {
+  return post("/budget/ack", { projectId });
+}
+
 function planQuery(licenseId: number | undefined, override: boolean): string {
   const params = new URLSearchParams();
   if (licenseId !== undefined) params.set("licenseId", String(licenseId));
