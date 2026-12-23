@@ -81,6 +81,9 @@ services:
     environment:
       <<: *runner-env
       FOREMAN_SERVICE: pipeline
+      # Two hours: one self-hosted CI runner queues runs of about 30 minutes
+      # each, and a run still waiting is not a failed one.
+      FOREMAN_CI_TIMEOUT_MINUTES: ${FOREMAN_CI_TIMEOUT_MINUTES:-120}
     stop_grace_period: 300s
 
   # Nightly docker/npm prune. Behind a profile so `up` never starts it; the
