@@ -16,6 +16,10 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
   within 3s.
 
 ### Changed
+- A green PR with a drizzle migration only waits for a human when the
+  migration deletes data (drops a table, column or schema, `TRUNCATE`,
+  `DELETE FROM`) or cannot be read in full, such as an edited or renamed one.
+  Migrations that only add or relax something merge and deploy on their own.
 - A plan refusal's `waitUntil` is reported as "waiting until" in `work
   task run`, `work plan status` and the dispatch log, since pinboard now
   also hands one back for its daily budget and agent pace, not only for a
