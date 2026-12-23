@@ -269,20 +269,116 @@ export function stageElapsedMs(stageEnteredAt: string | null, now: number): numb
   return Number.isNaN(entered) ? 0 : Math.max(0, now - entered);
 }
 
-// #61's item 2, and the one judgement call in the whole poller: a diff that
-// touches a drizzle migration holds for a human BEFORE merge, because a bad
-// migration against a live database is far costlier to unwind than a bad UI
-// change. Pinboard only knows a task can wait in `review` with the reason
-// `migration`; which diffs qualify is decided here.
-export function touchesMigration(paths: readonly string[]): boolean {
-  return paths.some((path) => /(^|\/)drizzle\/.*\.sql$/.test(path.trim()));
+// The one judgement call in the whole poller: a drizzle migration that
+// deletes data holds for a human BEFORE merge, because rows a live database
+// has lost cannot be brought back by reverting the PR. Every other migration
+// (new tables, columns, indexes, constraints) merges on green CI like any
+// other change. Pinboard only knows a task can wait in `review` with the
+// reason `migration`; which diffs qualify is decided here.
+export function isMigrationFile(path: string): boolean {
+  // git quotes a path with non-ASCII characters, hence the optional quote.
+  return /(^|\/)drizzle\/.*\.sql"?$/.test(path.trim());
+}
+
+// Strings, quoted identifiers, dollar quotes and comments, matched together in
+// one left-to-right pass so a comment marker inside a string (or a quote
+// inside a comment) is never taken for a real one. The last branch is an
+// opening mark nothing closed.
+const SQL_TOKEN =
+  /--[^\n\r]*|\/\*([\s\S]*?)\*\/|(\be'(?:\\[\s\S]|''|[^'\\])*'|'(?:''|[^'])*')|("(?:""|[^"])*")|\$(\w*)\$([\s\S]*?)\$\4\$|(['"]|\/\*)/gi;
+
+// The statements with comments dropped, strings emptied and quoted names
+// replaced by a plain one, so the patterns below only ever see SQL keywords.
+// A dollar-quoted body is code in a DO block, so its content stays. Null when
+// a quote or comment is left open, or comments are nested.
+function bareSql(sql: string): string | null {
+  let broken = false;
+  const bare = sql.replace(SQL_TOKEN, (_match, comment, text, name, _tag, body, open) => {
+    if (text) return " '' ";
+    if (name) return " q ";
+    if (body !== undefined) {
+      const inner = bareSql(body);
+      if (inner === null) broken = true;
+      return ` ; ${inner ?? ""} ; `;
+    }
+    if (open || comment?.includes("/*")) broken = true;
+    return " ";
+  });
+  return broken ? null : bare;
+}
+
+// Statements that delete rows or columns. `ALTER TABLE t DROP x` counts with
+// or without the optional COLUMN keyword; dropping a constraint, a default or
+// NOT NULL loses no data. Dropping a type, domain or extension with CASCADE
+// takes every column that uses it along. SQL built at run time or passed as a
+// plain string cannot be read here, so an EXECUTE (other than a trigger's
+// EXECUTE FUNCTION or a GRANT) and a DO or function body in quotes count too.
+const DELETES_DATA: readonly RegExp[] = [
+  /\bdrop\s+(?:table|schema|database|owned|column)\b/i,
+  /\bdrop\s+(?:type|domain|extension)\b[^;]*\bcascade\b/i,
+  /\btruncate\b/i,
+  /\bdelete\s+from\b/i,
+  /\bthen\s+delete\b/i,
+  /\balter\s+table\b[^;]*?\bdrop\s+(?!\s|constraint\b|not\s+null\b|default\b|identity\b|expression\b)/i,
+  /\bdrop\s+attribute\b/i,
+  /\bexecute\b\s*(?!\s|on\b|function\b|procedure\b)/i,
+  /\bdo\s*(?:language\s+\w+\s*)?''/i,
+  /\bas\s*''/i,
+];
+
+export function deletesData(sql: string): boolean {
+  // Split where drizzle does, on the raw marker, before reading any comment.
+  return sql.split("--> statement-breakpoint").some((part) => {
+    const statement = bareSql(part);
+    return statement === null || DELETES_DATA.some((pattern) => pattern.test(statement));
+  });
+}
+
+// The SQL of each migration file a unified diff adds as a new text file, by
+// path. A renamed, edited, deleted or binary migration is left out: the diff
+// does not show all of what it would run. Lines are counted off each hunk
+// header, so an added line that itself looks like a file header (`++ b/x`) is
+// still read as content.
+export function newMigrations(patch: string): Map<string, string> {
+  const files = new Map<string, string>();
+  let isNew = false;
+  let path = "";
+  let oldLeft = 0;
+  let newLeft = 0;
+  for (const line of patch.split("\n")) {
+    if (oldLeft > 0 || newLeft > 0) {
+      if (line.startsWith("+")) {
+        newLeft--;
+        if (isNew && isMigrationFile(path)) files.set(path, `${files.get(path) ?? ""}${line.slice(1)}\n`);
+      } else if (line.startsWith("-")) {
+        oldLeft--;
+      } else if (!line.startsWith("\\")) {
+        oldLeft--;
+        newLeft--;
+      }
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      oldLeft = Number(hunk[1] ?? 1);
+      newLeft = Number(hunk[2] ?? 1);
+    } else if (line.startsWith("diff --git ")) {
+      isNew = false;
+      path = "";
+    } else if (line.startsWith("new file mode ")) {
+      isNew = true;
+    } else if (line.startsWith("+++ b/")) {
+      path = line.slice("+++ b/".length).replace(/\t$/, "");
+    }
+  }
+  return files;
 }
 
 export interface AfterCiInput {
   autoDeployAllowed: boolean;
   localPath: string | null;
   repoSlugs: readonly string[];
-  // Repos whose diff holds for a human: a migration, or a diff that could not
+  // Repos whose diff holds for a human: a migration that deletes data, or a diff that could not
   // be read at all (unknown reads as "hold" - the cost of a needless human
   // look is a comment, the cost of guessing wrong is a bad migration).
   holdRepos: readonly string[];
@@ -317,7 +413,7 @@ export function decideAfterCi(input: AfterCiInput): { to: "awaiting_merge" | "re
     return {
       to: "review",
       reviewReason: "migration",
-      note: `CI is green, but the diff touches a database migration (${input.holdRepos.join(", ")}), so it holds for a human before merge. Approve it in pinboard's review queue to let the merge proceed.`,
+      note: `CI is green, but the diff has a database migration that deletes data, or that could not be read in full (${input.holdRepos.join(", ")}), so it holds for a human before merge. Approve it in pinboard's review queue to let the merge proceed.`,
     };
   }
   return { to: "awaiting_merge", note: "CI is green - merging." };
@@ -945,12 +1041,21 @@ export function decideCiFailure(input: {
   );
 }
 
-// The PR's changed files, for the migration hold. `null` means the diff could
-// not be read at all, which decideAfterCi treats as a hold rather than a pass.
-function prChangedFiles(prUrl: string, exec: Exec = run): string[] | null {
-  const result = exec("gh", ["pr", "diff", prUrl, "--name-only"]);
-  if (!result.ok) return null;
-  return result.stdout.split("\n").filter((line) => line.trim().length > 0);
+// Whether a PR waits for a human because of its migrations: one deletes data,
+// or could not be read in full (the diff failed to load, or the file is not a
+// new text file). The whole patch is only fetched when a migration is in it.
+function holdsForMigration(prUrl: string, exec: Exec = run): boolean {
+  const names = exec("gh", ["pr", "diff", prUrl, "--name-only"]);
+  if (!names.ok) return true;
+  const migrations = names.stdout.split("\n").map((name) => name.trim()).filter(isMigrationFile);
+  if (migrations.length === 0) return false;
+  const patch = exec("gh", ["pr", "diff", prUrl]);
+  if (!patch.ok) return true;
+  const readable = newMigrations(patch.stdout);
+  return migrations.some((path) => {
+    const sql = readable.get(path);
+    return sql === undefined || deletesData(sql);
+  });
 }
 
 // clears the usual merge failure without an agent - this task's
@@ -1197,8 +1302,7 @@ export async function handleAwaitingCi(entry: PipelineTask, repos: PipelineRepo[
   // Only once every repo is green, so a task waiting on a slow CI run does not
   // re-read every other repo's diff on each poll.
   for (const repo of checked) {
-    const files = prChangedFiles(repo.prUrl, exec);
-    if (files === null || touchesMigration(files)) holdRepos.push(repo.repoSlug);
+    if (holdsForMigration(repo.prUrl, exec)) holdRepos.push(repo.repoSlug);
   }
 
   const decision = decideAfterCi({

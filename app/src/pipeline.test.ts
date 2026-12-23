@@ -27,7 +27,9 @@ import {
   squashMergeArgs,
   githubOrgFromUrl,
   stageElapsedMs,
-  touchesMigration,
+  isMigrationFile,
+  deletesData,
+  newMigrations,
   truncateLog,
   withRetry,
   routeHandback,
@@ -207,18 +209,101 @@ test("stageElapsedMs never returns a negative elapsed time for a clock skew", ()
   assert.equal(stageElapsedMs("2026-09-17T12:05:00.000Z", now), 0);
 });
 
-// #61's item 2: a diff touching a drizzle migration holds for a human before
-// merge, because a bad migration against a live database is far costlier to
-// unwind than a bad UI change.
-test("touchesMigration recognises a drizzle migration anywhere in the repo", () => {
-  assert.equal(touchesMigration(["app/drizzle/0007_add_pipeline_columns.sql"]), true);
-  assert.equal(touchesMigration(["drizzle/0001_init.sql"]), true);
+// Only a drizzle migration that deletes data holds for a human before merge:
+// lost rows cannot be brought back by reverting the PR.
+test("isMigrationFile recognises a drizzle migration anywhere in the repo", () => {
+  for (const path of ["app/drizzle/0007_add_pipeline_columns.sql", "drizzle/0001_init.sql", 'app/drizzle/0002_\\303\\241.sql"']) assert.equal(isMigrationFile(path), true, path);
+  for (const path of ["app/drizzle/meta/_journal.json", "app/src/routes.ts", "scripts/seed.sql", ""]) assert.equal(isMigrationFile(path), false, path);
 });
 
-test("touchesMigration ignores drizzle's own metadata and ordinary sql", () => {
-  assert.equal(touchesMigration(["app/drizzle/meta/_journal.json", "app/src/routes.ts"]), false);
-  assert.equal(touchesMigration(["scripts/seed.sql"]), false);
-  assert.equal(touchesMigration([]), false);
+test("deletesData passes migrations that only add or relax", () => {
+  for (const sql of [
+    'ALTER TABLE "post" ADD COLUMN "added_at" timestamp with time zone;--> statement-breakpoint\nCREATE INDEX "i" ON "post" ("added_at");',
+    'CREATE TABLE "tag" ("id" serial PRIMARY KEY, "post" integer REFERENCES "post"("id") ON DELETE cascade);',
+    'ALTER TABLE "post" DROP CONSTRAINT "post_fk";',
+    'ALTER TABLE "post" ALTER COLUMN "x" DROP NOT NULL;\nALTER TABLE "post" ALTER COLUMN "x" DROP DEFAULT;',
+    'DROP INDEX "old_idx";',
+    "UPDATE post SET safety = 'safe' WHERE safety IS NULL;",
+    '-- we do not DROP TABLE here\nALTER TABLE "a" ADD COLUMN "deleted" boolean;',
+    "/* TRUNCATE\n nothing */ SELECT 1;",
+    "INSERT INTO log VALUES ('drop table a; delete from b');",
+    'ALTER TABLE "a" DROP  CONSTRAINT "x";\nALTER TABLE "a" DROP\n  CONSTRAINT "y";',
+    'ALTER TABLE "a" ADD COLUMN "truncate" text',
+    'ALTER TABLE "a" ADD COLUMN "b" text--> statement-breakpoint\nDROP INDEX "i"',
+    // drizzle-kit's enum change
+    'ALTER TABLE "a" ALTER COLUMN "s" SET DATA TYPE text;--> statement-breakpoint\nDROP TYPE "public"."s";--> statement-breakpoint\nCREATE TYPE "public"."s" AS ENUM(\'x\');',
+    "DO $$ BEGIN ALTER TABLE a ADD CONSTRAINT c CHECK (b <> 'it''s'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+    "CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION f();",
+    "GRANT EXECUTE ON FUNCTION f() TO app;",
+    "INSERT INTO a VALUES ('x') ON CONFLICT DO NOTHING;",
+    "ALTER TABLE a ADD COLUMN b text DEFAULT '' NOT NULL;",
+  ])
+    assert.equal(deletesData(sql), false, sql);
+});
+
+test("deletesData catches every way a migration loses rows or columns", () => {
+  for (const sql of [
+    'DROP TABLE "post";',
+    'drop table if exists post cascade;',
+    'ALTER TABLE "post" DROP COLUMN "caption";',
+    "ALTER TABLE post DROP caption;",
+    'ALTER TABLE "post"\n  ADD COLUMN "a" text,\n  DROP COLUMN "b";',
+    "TRUNCATE post;",
+    "DELETE FROM post WHERE id < 5;",
+    'ALTER TABLE "a" DROP CONSTRAINT "fk", DROP COLUMN "b";',
+    "DROP SCHEMA old CASCADE;",
+    // comment markers and semicolons inside strings
+    "UPDATE post SET c = replace(c, '--', ''); DROP TABLE old;",
+    "ALTER TABLE a ALTER COLUMN b SET DEFAULT '--', DROP COLUMN c;",
+    "ALTER TABLE a ALTER COLUMN b SET DEFAULT ';', DROP c;",
+    "-- only image/* rows matter\nDROP TABLE a;\n/* done */ SELECT 1;",
+    "INSERT INTO s VALUES ('image/*');\nDELETE FROM post;\nINSERT INTO j VALUES ('*/5 * * * *');",
+    "SELECT E'it\\'s'; DROP TABLE a; SELECT 'x';",
+    // columns that go with their type
+    'DROP TYPE "public"."status" CASCADE;',
+    "DROP EXTENSION vector CASCADE;",
+    "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE;",
+    "DO $$ BEGIN DELETE FROM a; END $$;",
+    "DO $do$ BEGIN EXECUTE 'DROP TABLE ' || t; END $do$;",
+    "DO $$ BEGIN EXECUTE(format('DROP TABLE %I', t)); END $$;",
+    "DO $$ BEGIN EXECUTE('DROP TABLE a'); END $$;",
+    "DO 'BEGIN DELETE FROM a; END';",
+    "DO LANGUAGE plpgsql 'BEGIN DELETE FROM a; END';",
+    "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS 'DELETE FROM a'; SELECT f();",
+    "-- note\rDROP TABLE a;",
+    "-- old --> statement-breakpoint DROP TABLE a;",
+    "ALTER TYPE t DROP ATTRIBUTE b CASCADE;",
+    // cannot be read: nested comments, or a quote or comment left open
+    "/* a /* b */ don't */ DROP TABLE a; -- don't",
+    "SELECT 'oops; ADD COLUMN x",
+    "/* oops",
+  ])
+    assert.equal(deletesData(sql), true, sql);
+});
+
+const patchFor = (path: string, ...added: string[]) =>
+  [`diff --git a/${path} b/${path}`, "new file mode 100644", "--- /dev/null", `+++ b/${path}`, `@@ -0,0 +1,${added.length} @@`, ...added.map((l) => `+${l}`), "\\ No newline at end of file", ""].join("\n");
+
+test("newMigrations reads new migration files only, line by line", () => {
+  const patch =
+    patchFor("app/src/a.ts", "db.execute('DROP TABLE x')") +
+    patchFor("app/drizzle/0002_x.sql", "ALTER TABLE a ADD b text;", "++ b/src/a.ts", "DROP TABLE a;") +
+    patchFor("app/drizzle/meta/_journal.json", "{}") +
+    patchFor("app/drizzle/0003_y.sql", "SELECT 1;");
+  assert.deepEqual([...newMigrations(patch)], [
+    ["app/drizzle/0002_x.sql", "ALTER TABLE a ADD b text;\n++ b/src/a.ts\nDROP TABLE a;\n"],
+    ["app/drizzle/0003_y.sql", "SELECT 1;\n"],
+  ]);
+});
+
+// What the diff does not show in full.
+const RENAMED = ["diff --git a/scripts/clean.sql b/drizzle/0003.sql", "similarity index 60%", "rename from scripts/clean.sql", "rename to drizzle/0003.sql", "--- a/scripts/clean.sql", "+++ b/drizzle/0003.sql", "@@ -9,0 +10 @@ x", "+SELECT 5;", ""].join("\n");
+const RENAMED_ONLY = ["diff --git a/scripts/clean.sql b/drizzle/0003.sql", "similarity index 100%", "rename from scripts/clean.sql", "rename to drizzle/0003.sql", ""].join("\n");
+const EDITED = ["diff --git a/drizzle/0003.sql b/drizzle/0003.sql", "index 1..2 100644", "--- a/drizzle/0003.sql", "+++ b/drizzle/0003.sql", "@@ -1,2 +1,2 @@", " ALTER TABLE a", "-  ADD x int;", "+  ADD y int;", ""].join("\n");
+const BINARY = ["diff --git a/drizzle/0003.sql b/drizzle/0003.sql", "new file mode 100644", "index 0..1", "Binary files /dev/null and b/drizzle/0003.sql differ", ""].join("\n");
+
+test("newMigrations leaves out renamed, edited and binary migrations", () => {
+  for (const patch of [RENAMED, RENAMED_ONLY, EDITED, BINARY]) assert.equal(newMigrations(patch).size, 0, patch);
 });
 
 // a healthy deploy closes the task, whoever it belongs to: review happens
@@ -256,7 +341,7 @@ test("decideAfterCi refuses to merge production even with auto-deploy on", () =>
   assert.match(decision.note, /production is never eligible/);
 });
 
-test("decideAfterCi holds a migration diff for a human before merge", () => {
+test("decideAfterCi holds a data-deleting migration for a human before merge", () => {
   const decision = decideAfterCi({ autoDeployAllowed: true, localPath: "my-org/pinboard", repoSlugs: ["pinboard"], holdRepos: ["pinboard"] });
   assert.equal(decision.to, "review");
   assert.equal(decision.reviewReason, "migration");
@@ -777,6 +862,36 @@ test("a merged PR with a deleted branch is skipped and the open green PR moves t
   assert.equal(outcome.moved, "awaiting_merge");
   assert.equal(outcome.note, "CI green");
   assert.ok(!gh.calls.some((call) => call.includes("almanac")), gh.calls.join("\n"));
+});
+
+const SITE_WITH_MIGRATION = (patch: string | null): Array<[RegExp, string]> => [
+  ...GREEN_SITE.slice(0, -1),
+  [/pr diff \S+\/site\/pull\/2 --name-only/, "app/drizzle/0002_x.sql\n"],
+  ...(patch === null ? [] : [[/pr diff \S+\/site\/pull\/2$/, patch] as [RegExp, string]]),
+];
+
+test("a green PR with an additive migration merges on its own", async () => {
+  const gh = fakeGh(SITE_WITH_MIGRATION(patchFor("app/drizzle/0002_x.sql", 'ALTER TABLE "a" ADD COLUMN "b" text;')));
+  const outcome = await handleAwaitingCi(CI_ENTRY, [OPEN_SITE], CI_NOW, gh);
+  assert.equal(outcome.moved, "awaiting_merge");
+});
+
+test("a migration that deletes data, or cannot be read, waits for a human", async () => {
+  for (const patch of [patchFor("app/drizzle/0002_x.sql", 'DROP TABLE "a";'), null, ""]) {
+    const outcome = await handleAwaitingCi(CI_ENTRY, [OPEN_SITE], CI_NOW, fakeGh(SITE_WITH_MIGRATION(patch)));
+    assert.equal(outcome.moved, "review", String(patch));
+    assert.equal(outcome.reviewReason, "migration");
+  }
+});
+
+test("one unreadable migration next to a harmless one still waits for a human", async () => {
+  const additive = patchFor("drizzle/0002.sql", 'ALTER TABLE "a" ADD COLUMN "b" text;');
+  const both = (patch: string) => fakeGh([...GREEN_SITE.slice(0, -1), [/pr diff \S+\/site\/pull\/2 --name-only/, "drizzle/0002.sql\ndrizzle/0003.sql\n"], [/pr diff \S+\/site\/pull\/2$/, patch]]);
+  for (const other of [RENAMED, RENAMED_ONLY, EDITED, BINARY, patchFor("drizzle/0003.sql", "DROP TABLE a;")]) {
+    assert.equal((await handleAwaitingCi(CI_ENTRY, [OPEN_SITE], CI_NOW, both(additive + other))).moved, "review", other);
+  }
+  const fine = additive + patchFor("drizzle/0003.sql", "SELECT 1;");
+  assert.equal((await handleAwaitingCi(CI_ENTRY, [OPEN_SITE], CI_NOW, both(fine))).moved, "awaiting_merge");
 });
 
 test("a PR pinboard still has as open but GitHub has merged is skipped once its head cannot be read", async () => {
