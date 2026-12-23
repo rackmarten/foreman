@@ -16,6 +16,9 @@ publishes the container image `ghcr.io/rackmarten/foreman` at that version.
   within 3s.
 
 ### Changed
+- The compose file has the pipeline wait 120 minutes for a PR's CI instead of
+  30, so a run queued behind others on one runner is not handed back as
+  failed. `FOREMAN_CI_TIMEOUT_MINUTES` in `.env` still overrides it.
 - A green PR with a drizzle migration only waits for a human when the
   migration deletes data (drops a table, column or schema, `TRUNCATE`,
   `DELETE FROM`) or cannot be read in full, such as an edited or renamed one.
